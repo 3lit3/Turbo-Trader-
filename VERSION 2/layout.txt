@@ -1,0 +1,10 @@
+smc_deriv_bot/
+├── config.py              # All configurable parameters (risk, symbols, Telegram, etc.)
+├── smc_engine.py          # SMC signal logic (4H bias + 1H OB + engulfing)
+├── atr_manager.py         # ATR calculation, position sizing, SL calculation
+├── mt5_scanner.py         # MT5 multi-symbol scanner
+├── telegram_bot.py        # Telegram approval/rejection + notification
+├── dashboard.py           # Flask Web dashboard
+├── backtester.py          # Historical backtesting engine
+├── main.py                # Main loop: scan -> signal -> Telegram approval -> execute
+└── requirements.txt

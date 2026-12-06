@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Turbo SMC · Deriv Assistant</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◈</span>
+      <div>
+        <strong>TURBO SMC</strong>
+        <small>Deriv Volatility · MT5</small>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="modeBadge" class="badge badge-muted">…</span>
+      <span id="connBadge" class="badge badge-muted">…</span>
+      <span id="clockBadge" class="badge badge-muted mono">—</span>
+      <button id="killBtn" class="btn btn-danger" title="Disable all new execution immediately">
+        KILL SWITCH
+      </button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="overview">Overview</button>
+    <button class="tab" data-tab="scanner">Scanner</button>
+    <button class="tab" data-tab="signals">Signals <span id="signalCount" class="pill">0</span></button>
+    <button class="tab" data-tab="chart">Chart</button>
+    <button class="tab" data-tab="positions">Open Trades</button>
+    <button class="tab" data-tab="risk">Risk Settings</button>
+    <button class="tab" data-tab="backtest">Backtest</button>
+    <button class="tab" data-tab="logs">Activity</button>
+  </nav>
+
+  <main>
+    <!-- ================= OVERVIEW ================= -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="grid cards">
+        <article class="card"><label>Equity</label><strong id="ovEquity">—</strong><small id="ovBalance"></small></article>
+        <article class="card"><label>Drawdown</label><strong id="ovDrawdown">—</strong><small>from session peak</small></article>
+        <article class="card"><label>Open positions</label><strong id="ovPositions">—</strong><small id="ovInstruments"></small></article>
+        <article class="card"><label>Aggregate risk</label><strong id="ovRisk">—</strong>
+          <div class="meter"><span id="ovRiskBar"></span></div>
+          <small id="ovRiskBudget"></small>
+        </article>
+        <article class="card"><label>Pending approvals</label><strong id="ovPending">—</strong><small id="ovActiveSignals"></small></article>
+        <article class="card"><label>Engine</label><strong id="ovEngine">—</strong><small id="ovScan"></small></article>
+      </div>
+
+      <div class="card wide">
+        <div class="card-head">
+          <h2>Latest proposals</h2>
+          <button class="btn btn-ghost" data-goto="signals">View all</button>
+        </div>
+        <div id="ovSignals" class="stack"></div>
+      </div>
+
+      <div class="card wide">
+        <div class="card-head"><h2>System</h2></div>
+        <dl class="kv" id="ovSystem"></dl>
+      </div>
+    </section>
+
+    <!-- ================= SCANNER ================= -->
+    <section id="tab-scanner" class="tab-panel">
+      <div class="toolbar">
+        <input id="scanSearch" class="input" type="search" placeholder="Filter instruments…" />
+        <select id="scanFilter" class="input">
+          <option value="">All statuses</option>
+          <option value="bullish">Bullish</option>
+          <option value="bearish">Bearish</option>
+          <option value="no_trend">No trend</option>
+          <option value="valid_setup">Valid setup</option>
+          <option value="waiting_retracement">Waiting retracement</option>
+          <option value="waiting_confirmation">Waiting confirmation</option>
+          <option value="waiting_engulf">Waiting engulf</option>
+          <option value="no_setup">No active setup</option>
+        </select>
+        <span class="muted" id="scanSummary"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Instrument</th><th>Price</th><th>1H bias</th><th>ATR</th>
+              <th>Volatility</th><th>Order block</th><th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="scanBody"><tr><td colspan="7" class="empty">Loading scanner…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= SIGNALS ================= -->
+    <section id="tab-signals" class="tab-panel">
+      <div class="toolbar">
+        <select id="signalFilter" class="input">
+          <option value="PROPOSED">Awaiting approval</option>
+          <option value="OPEN">Open / executed</option>
+          <option value="">All</option>
+          <option value="REJECTED">Rejected</option>
+          <option value="EXPIRED">Expired</option>
+          <option value="STALE">Stale</option>
+          <option value="FAILED">Failed</option>
+          <option value="CLOSED">Closed</option>
+        </select>
+        <span class="muted">Approval is single-use and revalidated against live price, spread and risk.</span>
+      </div>
+      <div id="signalList" class="stack"><p class="empty">Loading signals…</p></div>
+    </section>
+
+    <!-- ================= CHART ================= -->
+    <section id="tab-chart" class="tab-panel">
+      <div class="toolbar">
+        <select id="chartSymbol" class="input"></select>
+        <div class="seg" id="chartTf">
+          <button class="seg-btn" data-tf="M5">5M</button>
+          <button class="seg-btn active" data-tf="M15">15M</button>
+          <button class="seg-btn" data-tf="H1">1H</button>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="chartReset" type="button">Reset</button>
+        <button class="btn btn-ghost btn-sm" id="chartLatest" type="button">Latest</button>
+        <span class="muted" id="chartMeta"></span>
+      </div>
+      <div class="card chart-card">
+        <canvas id="chartCanvas"></canvas>
+      </div>
+      <div class="card wide" id="chartLegend">
+        <span class="legend"><i class="sw sw-ob"></i> 15M order block</span>
+        <span class="legend"><i class="sw sw-entry"></i> Entry</span>
+        <span class="legend"><i class="sw sw-sl"></i> Stop loss</span>
+        <span class="legend"><i class="sw sw-tp"></i> Take profit</span>
+        <span class="legend"><i class="sw sw-swing"></i> Confirmed 1H swing</span>
+        <span class="legend muted">Drag to pan · wheel / pinch to zoom · crosshair to inspect</span>
+      </div>
+    </section>
+
+    <!-- ================= POSITIONS ================= -->
+    <section id="tab-positions" class="tab-panel">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Ticket</th><th>Instrument</th><th>Side</th><th>Volume</th><th>Entry</th>
+                <th>Current</th><th>SL</th><th>TP</th><th>P/L</th><th></th></tr>
+          </thead>
+          <tbody id="posBody"><tr><td colspan="10" class="empty">Loading positions…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= RISK ================= -->
+    <section id="tab-risk" class="tab-panel">
+      <div class="card wide">
+        <div class="card-head">
+          <h2>Risk &amp; strategy settings</h2>
+          <span class="muted mono" id="configHash"></span>
+        </div>
+        <p class="muted">Changes are validated, versioned and audited. The scanner reloads its engine automatically.</p>
+        <form id="settingsForm" class="settings-grid"></form>
+        <div class="actions">
+          <button class="btn btn-primary" id="saveSettings" type="button">Save settings</button>
+          <button class="btn btn-ghost" id="resetSettings" type="button">Reload</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= BACKTEST ================= -->
+    <section id="tab-backtest" class="tab-panel">
+      <div class="card wide">
+        <div class="card-head"><h2>Historical backtest</h2></div>
+        <p class="muted">
+          Same engine as live. Signals execute at the next bar open, SL is assumed before TP
+          when both are touched, and spread is applied. Synthetic-index results are not predictive.
+        </p>
+        <div class="toolbar">
+          <label class="field"><span>Bars per symbol</span>
+            <input id="btBars" class="input" type="number" min="300" max="20000" value="1500" />
+          </label>
+          <label class="field"><span>Initial balance</span>
+            <input id="btBalance" class="input" type="number" min="100" value="10000" />
+          </label>
+          <button class="btn btn-primary" id="btRun">Run backtest</button>
+          <span class="muted" id="btStatus"></span>
+        </div>
+      </div>
+      <div id="btResults" class="stack"></div>
+    </section>
+
+    <!-- ================= LOGS ================= -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="toolbar"><span class="muted">Every setup, approval, execution, closure and config change is recorded.</span></div>
+      <div class="table-wrap">
+        <table class="data-table compact">
+          <thead><tr><th>Time</th><th>Event</th><th>Signal</th><th>Actor</th><th>Detail</th></tr></thead>
+          <tbody id="logBody"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <footer class="footer">
+    <span>Deterministic rule engine · manual approval · demo-first</span>
+    <span id="footerClock" class="mono"></span>
+  </footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

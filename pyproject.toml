@@ -1,0 +1,10 @@
+[project]
+name = "smc-trading-assistant"
+version = "0.1.0"
+description = "Deterministic SMC trading assistant for Deriv Volatility Indices on MT5"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning"]

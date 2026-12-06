@@ -1,0 +1,13 @@
+# ---- Core data ----
+pandas>=2.0.0,<3.0.0
+numpy>=1.24.0,<3.0.0
+
+# ---- Web dashboard (Flask + SSE) ----
+Flask>=3.0.0,<4.0.0
+Werkzeug>=3.0.0,<4.0.0
+
+# ---- Telegram bot (async, v20+) ----
+python-telegram-bot>=20.7,<22.0
+
+# ---- MT5 (Windows only — live scanning/execution) ----
+MetaTrader5>=5.0.45 ; sys_platform == "win32"

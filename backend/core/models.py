@@ -36,10 +36,9 @@ class VolatilityRegime(str, Enum):
 class OBState(str, Enum):
     FRESH = "FRESH"
     TOUCHED = "TOUCHED"
-    REJECTION = "REJECTION"
     CONFIRMED = "CONFIRMED"
     INVALIDATED = "INVALIDATED"
-    EXPIRED = "EXPIRED"
+    MITIGATED = "MITIGATED"
 
 
 class SignalStatus(str, Enum):
@@ -157,7 +156,14 @@ class OrderBlock:
     state: OBState = OBState.FRESH
     touched_index: int | None = None
     rejection_index: int | None = None
-    expiry_index: int = 0
+    mitigated: bool = False
+    mitigation_time: int | None = None
+    mitigation_index: int | None = None
+    mitigation_price: float | None = None
+    mitigation_reason: str | None = None
+    structurally_invalidated: bool = False
+    invalidated_time: int | None = None
+    invalidated_reason: str | None = None
     consumed: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -168,6 +174,13 @@ class OrderBlock:
     @property
     def zone_height(self) -> float:
         return self.high - self.low
+
+    @property
+    def final_status(self) -> OBState | None:
+        """Terminal lifecycle status, if one has been reached."""
+        if self.state in (OBState.CONFIRMED, OBState.INVALIDATED, OBState.MITIGATED):
+            return self.state
+        return None
 
     def contains(self, price: float) -> bool:
         return self.low <= price <= self.high
@@ -185,9 +198,19 @@ class OrderBlock:
             "bos_time": self.meta.get("bos_time"),
             "bos_price": self.bos_price,
             "state": self.state.value,
+            "breaker": bool(self.meta.get("breaker")),
+            "breaker_of": self.meta.get("breaker_of"),
+            "breaker_reason": self.meta.get("breaker_reason"),
             "touched_time": self.meta.get("touched_time"),
             "rejection_time": self.meta.get("rejection_time"),
-            "expiry_time": self.meta.get("expiry_time"),
+            "mitigated": self.mitigated,
+            "mitigation_time": self.mitigation_time,
+            "mitigation_index": self.mitigation_index,
+            "mitigation_price": self.mitigation_price,
+            "mitigation_reason": self.mitigation_reason,
+            "structurally_invalidated": self.structurally_invalidated,
+            "invalidated_time": self.invalidated_time,
+            "invalidated_reason": self.invalidated_reason,
         }
 
 
@@ -209,14 +232,22 @@ class RawSignal:
     tp_source: str
     signal_index: int
     signal_time: int
-    rejection_index: int
-    rejection_time: int
+    rejection_index: int | None
+    rejection_time: int | None
     engulf_index: int
     engulf_time: int
-    rejection_bar: Bar
+    rejection_bar: Bar | None
     engulf_bar: Bar
     h4_reference: float | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+    # Complete trend/order-block/entry mapping this signal was produced under.
+    timeframes: dict[str, Any] = field(default_factory=dict)
+    # Direction filter active when the signal was generated.
+    trade_direction: str = "BOTH"
+    # Independent entry path: "rejection" or "engulfing".
+    entry_path: str = "rejection"
+    # Breaker-block reversal setting active when the signal was generated.
+    breaker_blocks_enabled: bool = False
 
     def key(self) -> str:
         return f"{self.symbol}:{self.ob.id}:{self.direction.value}"
@@ -332,6 +363,9 @@ class Proposal:
     config_hash: str
     symbol_spec: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
+    timeframes: dict[str, Any] = field(default_factory=dict)
+    trade_direction: str = "BOTH"
+    breaker_blocks_enabled: bool = False
 
     @staticmethod
     def new_id() -> str:
@@ -364,6 +398,9 @@ class Proposal:
             "config_hash": self.config_hash,
             "symbol_spec": self.symbol_spec,
             "meta": self.meta,
+            "timeframes": self.timeframes,
+            "trade_direction": self.trade_direction,
+            "breaker_blocks_enabled": self.breaker_blocks_enabled,
         }
 
 

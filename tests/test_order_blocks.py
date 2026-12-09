@@ -61,5 +61,7 @@ def test_ob_zone_uses_full_candle_range_by_default():
     ob = OBDetection.build("TEST", bars, 0, 2, Direction.BULL, params, bos_time=bars[2].time)
     assert ob.high == 95.0 and ob.low == 90.0
     assert ob.direction is Direction.BULL
-    assert ob.expiry_index == 2 + params.ob_max_age_bars
+    assert not hasattr(ob, "expiry_index")
+    assert ob.mitigated is False and ob.mitigation_time is None
+    assert ob.structurally_invalidated is False and ob.invalidated_time is None
     assert 90.0 <= ob.midpoint <= 95.0

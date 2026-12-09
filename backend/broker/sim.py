@@ -136,10 +136,10 @@ class SimBroker:
     name = "sim"
     connected = True
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, start_time: int | None = None) -> None:
         self.settings = settings
         self._lock = threading.RLock()
-        now = int(time.time())
+        now = int(time.time()) if start_time is None else int(start_time)
         bar_open = now - (now % 300)
         self._series: dict[str, _SimSeries] = {}
         for index in _SYMBOLS:

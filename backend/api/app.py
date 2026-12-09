@@ -9,14 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.config import BASE_DIR, TUNABLE_FIELDS
+from backend.config import BASE_DIR, TRADE_DIRECTIONS, TUNABLE_FIELDS
 from backend.core.db import iso, now_utc
 from backend.services.config_store import ConfigError
 from backend.services.trading import TradingService
+from backend.strategy.timeframes import options as timeframe_options
 
 log = logging.getLogger(__name__)
 FRONTEND = BASE_DIR / "frontend"
@@ -26,10 +27,19 @@ class BacktestRequest(BaseModel):
     symbols: list[str] | None = None
     bars: int | None = None
     initial_balance: float | None = None
+    commission_per_lot: float | None = None
+    slippage_points: float | None = None
+    oos_ratio: float = 0.0
+    walk_forward_folds: int = 0
 
 
 class KillSwitchRequest(BaseModel):
     enabled: bool
+
+
+class InstrumentSelectionRequest(BaseModel):
+    symbols: list[str] = []
+    configured: bool = True
 
 
 def _check_auth(request: Request, service: TradingService) -> str:
@@ -134,12 +144,18 @@ def create_app(service: TradingService) -> FastAPI:
         return {
             "values": service.store.tunables(),
             "fields": list(TUNABLE_FIELDS),
+            "timeframe_options": timeframe_options(),
+            "direction_options": [
+                {"value": code, "label": label}
+                for code, label in TRADE_DIRECTIONS.items()
+            ],
             "readonly": {
                 "broker": s.broker,
                 "trading_mode": s.trading_mode,
                 "live_trading_enabled": s.live_trading_enabled,
                 "config_hash": service.store.config_hash(),
                 "symbols": len(service._symbols),  # noqa: SLF001
+                "timeframes": service.store.settings.timeframes().as_dict(),
             },
         }
 
@@ -174,7 +190,8 @@ def create_app(service: TradingService) -> FastAPI:
         ]}
 
     @app.get("/api/chart/{symbol}")
-    def chart(symbol: str, request: Request, timeframe: str = "M15", limit: int = 300) -> dict[str, Any]:
+    def chart(symbol: str, request: Request, timeframe: str | None = None,
+              limit: int = 300) -> dict[str, Any]:
         _check_auth(request, service)
         return service.chart(symbol, timeframe, min(limit, 1000))
 
@@ -188,6 +205,14 @@ def create_app(service: TradingService) -> FastAPI:
         _check_auth(request, service)
         return {"backtests": service.db.list_backtests()}
 
+    @app.get("/api/backtests/compare")
+    def compare_backtests(request: Request, ids: str = "") -> dict[str, Any]:
+        _check_auth(request, service)
+        wanted = [i.strip() for i in ids.split(",") if i.strip()]
+        if not wanted:
+            raise HTTPException(status_code=400, detail="ids is required")
+        return service.compare_backtests(wanted)
+
     @app.get("/api/backtests/{run_id}")
     def backtest_detail(run_id: str, request: Request) -> dict[str, Any]:
         _check_auth(request, service)
@@ -196,12 +221,67 @@ def create_app(service: TradingService) -> FastAPI:
             raise HTTPException(status_code=404, detail="backtest not found")
         return row
 
+    @app.get("/api/backtests/{run_id}/export")
+    def backtest_export(run_id: str, request: Request, format: str = "json") -> Response:
+        _check_auth(request, service)
+        data = service.backtest_export(run_id, format)
+        if data is None:
+            raise HTTPException(status_code=404, detail="backtest not found")
+        return Response(
+            content=data["content"], media_type=data["media_type"],
+            headers={"Content-Disposition": f'attachment; filename="{data["filename"]}"'},
+        )
+
+    @app.get("/api/instruments")
+    def instruments(request: Request) -> dict[str, Any]:
+        _check_auth(request, service)
+        return service.instruments()
+
+    @app.post("/api/instruments/selection")
+    def instrument_selection(payload: InstrumentSelectionRequest,
+                             request: Request) -> dict[str, Any]:
+        who = _check_auth(request, service)
+        try:
+            return service.update_instrument_selection(
+                payload.symbols, payload.configured, who)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/analytics")
+    def analytics(request: Request, source: str = "live",
+                  run_id: str | None = None) -> dict[str, Any]:
+        _check_auth(request, service)
+        return service.analytics(source, run_id)
+
+    @app.get("/api/analysis/losses")
+    def loss_analysis(request: Request, source: str = "live",
+                      run_id: str | None = None) -> dict[str, Any]:
+        _check_auth(request, service)
+        return service.loss_analysis(source, run_id)
+
+    @app.get("/api/trades/{signal_id}")
+    def trade_detail(signal_id: str, request: Request) -> dict[str, Any]:
+        _check_auth(request, service)
+        data = service.trade_detail(signal_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="trade not found")
+        return data
+
+    @app.get("/api/trades/{signal_id}/chart")
+    def trade_chart(signal_id: str, request: Request, limit: int = 600) -> dict[str, Any]:
+        _check_auth(request, service)
+        return service.trade_chart(signal_id, min(limit, 1000))
+
     @app.post("/api/backtests")
     async def run_backtest_endpoint(payload: BacktestRequest, request: Request) -> dict[str, Any]:
         _check_auth(request, service)
         return await service.run_backtest_async(
             symbols=payload.symbols, bars=payload.bars,
             initial_balance=payload.initial_balance,
+            commission_per_lot=payload.commission_per_lot,
+            slippage_points=payload.slippage_points,
+            oos_ratio=payload.oos_ratio,
+            walk_forward_folds=payload.walk_forward_folds,
         )
 
     @app.exception_handler(ConfigError)

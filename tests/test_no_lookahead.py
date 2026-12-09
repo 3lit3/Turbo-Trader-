@@ -51,4 +51,5 @@ def test_signal_time_is_next_bar_after_confirmation():
     for signal in engine.signals:
         assert signal.engulf_time == signal.engulf_bar.time + 300
         assert signal.signal_time == signal.engulf_time
-        assert signal.rejection_index <= signal.engulf_index
+        if signal.rejection_index is not None:
+            assert signal.rejection_index <= signal.engulf_index

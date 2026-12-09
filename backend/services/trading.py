@@ -7,6 +7,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.analytics import exports, metrics, recommend
+from backend.analytics.diagnostics import signal_diagnostics
+from backend.analytics.losses import classify_loss, summarize_losses
+from backend.analytics.metrics import normalize_backtest_trade, normalize_signal
 from backend.backtesting.engine import run_backtest
 from backend.broker.base import Broker
 from backend.config import Settings
@@ -25,7 +29,7 @@ from backend.notifications.base import Notifier, NullNotifier
 from backend.risk.exposure import capacity_available, max_risk_money
 from backend.risk.levels import drift_reason, rejection_invalidated, rr_ratio, validate_levels
 from backend.risk.position_sizing import size_position
-from backend.services.config_store import ConfigStore
+from backend.services.config_store import ConfigError, ConfigStore
 from backend.strategy.engine import SymbolEngine
 
 log = logging.getLogger(__name__)
@@ -45,6 +49,7 @@ class TradingService:
 
         self._engines: dict[str, SymbolEngine] = {}
         self._specs: dict[str, SymbolSpec] = {}
+        self._discovered: dict[str, SymbolSpec] = {}
         self._symbols: list[str] = []
         self._config_hash = ""
         self._symbol_fingerprint: tuple = ()
@@ -83,6 +88,9 @@ class TradingService:
         self.db.audit("service_started", detail={
             "broker": self.broker.name, "mode": self.store.settings.trading_mode,
             "symbols": len(self._symbols), "config_hash": self.store.config_hash(),
+            "timeframes": self.store.settings.timeframes().as_dict(),
+            "trade_direction": self.store.settings.trade_direction,
+            "breaker_blocks_enabled": self.store.settings.breaker_blocks_enabled,
         })
         log.info("Trading service started (%s, %d symbols)", self.broker.name, len(self._symbols))
 
@@ -112,25 +120,36 @@ class TradingService:
             log.exception("symbol discovery failed")
             return
         rx = re.compile(settings.symbol_regex, re.IGNORECASE)
-        selected: list[SymbolSpec] = []
+        discovered: list[SymbolSpec] = []
         for spec in specs:
             name = spec.name
             if not rx.search(name):
                 continue
             if not settings.include_1s and "(1s)" in name:
                 continue
-            if settings.monitored_symbols and name not in settings.monitored_symbols:
-                continue
-            selected.append(spec)
-        selected.sort(key=lambda s: s.name)
-        selected = selected[: settings.max_symbols]
-        self._specs = {s.name: s for s in selected}
-        self._symbols = [s.name for s in selected]
+            discovered.append(spec)
+        discovered.sort(key=lambda s: s.name)
+        self._discovered = {s.name: s for s in discovered}
+
+        # An unconfigured selection means "all discovered". An explicitly empty
+        # selection (configured=True, []) must stay empty - never fall back to all.
+        if settings.symbols_configured:
+            chosen = [s for s in discovered if s.name in settings.monitored_symbols]
+        else:
+            chosen = discovered
+        chosen = chosen[: settings.max_symbols]
+        self._specs = {s.name: s for s in chosen}
+        self._symbols = [s.name for s in chosen]
         self._symbol_fingerprint = (
             tuple(self._symbols), settings.symbol_regex, settings.include_1s,
             settings.max_symbols, tuple(settings.monitored_symbols),
+            settings.symbols_configured,
         )
-        log.info("Discovered %d tradable volatility indices", len(self._symbols))
+        if settings.symbols_configured:
+            log.info("Discovered %d instrument(s); %d selected",
+                     len(self._discovered), len(self._symbols))
+        else:
+            log.info("Discovered %d tradable volatility indices", len(self._symbols))
 
     def _rebuild_engines_sync(self) -> None:
         settings = self.store.settings
@@ -150,6 +169,9 @@ class TradingService:
                 bars = []
             for bar in bars:
                 engine.on_bar(bar)  # historical signals intentionally discarded
+            # on_bar also appends to engine.signals; drop the warm-up replay so
+            # the chart/UI only ever shows signals emitted after this rebuild.
+            engine.signals.clear()
             engines[symbol] = engine
         self._engines = engines
         self._config_hash = self.store.config_hash()
@@ -162,6 +184,7 @@ class TradingService:
         fingerprint = (
             tuple(self._symbols), settings.symbol_regex, settings.include_1s,
             settings.max_symbols, tuple(settings.monitored_symbols),
+            settings.symbols_configured,
         )
         if fingerprint != self._symbol_fingerprint:
             self._refresh_symbols()
@@ -269,6 +292,15 @@ class TradingService:
                         continue
                     for raw in engine.on_bar(bar):
                         await self._on_raw_signal(raw)
+                # A reliable live tick can record first-touch mitigation
+                # before the current entry candle closes; signals still wait
+                # for completed candles in the engine.
+                try:
+                    quote = self.broker.tick(symbol)
+                except Exception:  # noqa: BLE001
+                    quote = None
+                if quote is not None:
+                    engine.observe_price(quote.mid, quote.time)
 
             self._sync_positions()
             self._expire()
@@ -336,13 +368,15 @@ class TradingService:
             spread_points=quote.spread_points,
             bias=raw.bias,
             ob=raw.ob.as_dict() | {
-                "rejection_time": ts_iso(raw.rejection_bar.time),
+                "rejection_time": (ts_iso(raw.rejection_bar.time)
+                                   if raw.rejection_bar else None),
                 "engulf_time": ts_iso(raw.engulf_bar.time),
             },
             confirmation={
-                "rejection": _bar_payload(raw.rejection_bar),
+                "rejection": (_bar_payload(raw.rejection_bar)
+                              if raw.rejection_bar else None),
                 "engulfing": _bar_payload(raw.engulf_bar),
-                "type": "rejection + engulfing",
+                "type": raw.entry_path,
                 "engulf_close_time": ts_iso(raw.engulf_time),
             },
             tp_source=raw.tp_source,
@@ -365,7 +399,11 @@ class TradingService:
                 "ob_id": raw.ob.id, "signal_time": ts_iso(raw.signal_time),
                 "h4_reference": raw.h4_reference,
                 "dedupe_key": raw.key(),
+                "diagnostics": signal_diagnostics(raw, settings.strategy_params()),
             },
+            timeframes=raw.timeframes or settings.timeframes().as_dict(),
+            trade_direction=raw.trade_direction or settings.trade_direction,
+            breaker_blocks_enabled=settings.breaker_blocks_enabled,
         )
         payload = proposal.as_dict()
         payload["dedupe_key"] = raw.key()
@@ -640,6 +678,9 @@ class TradingService:
             "active_signals": active,
             "pending_approvals": counts.get("PROPOSED", 0),
             "instruments": len(self._symbols),
+            "timeframes": settings.timeframes().as_dict(),
+            "trade_direction": settings.trade_direction,
+            "breaker_blocks_enabled": settings.breaker_blocks_enabled,
             "engine_running": self._background_running,
             "last_scan": self._last_scan,
             "last_error": self._last_error,
@@ -657,6 +698,7 @@ class TradingService:
         }
 
     def scanner(self) -> dict[str, Any]:
+        settings = self.store.settings
         rows = []
         pending = self.db.list_signals("PROPOSED", 200)
         pending_symbols: dict[str, int] = {}
@@ -683,8 +725,6 @@ class TradingService:
                 status = "waiting_retracement"
             elif ob["state"] == "TOUCHED":
                 status = "waiting_confirmation"
-            elif ob["state"] == "REJECTION":
-                status = "waiting_engulf"
             elif ob["state"] == "CONFIRMED":
                 status = "valid_setup"
             else:
@@ -698,31 +738,39 @@ class TradingService:
                 "pending_signals": pending_symbols.get(symbol, 0),
                 "status": status,
             })
-        return {"rows": rows, "filters": [
+        return {"rows": rows, "timeframes": settings.timeframes().as_dict(),
+                "trade_direction": settings.trade_direction, "filters": [
             "bullish", "bearish", "no_trend", "valid_setup",
-            "waiting_retracement", "waiting_confirmation", "waiting_engulf", "no_setup",
+            "waiting_retracement", "waiting_confirmation", "no_setup",
         ]}
 
-    def chart(self, symbol: str, timeframe: str = "M15", limit: int = 300) -> dict[str, Any]:
+    def chart(self, symbol: str, timeframe: str | None = None,
+              limit: int = 300) -> dict[str, Any]:
         engine = self._engines.get(symbol)
+        timeframes = self.store.settings.timeframes()
+        tf = (timeframe or timeframes.order_block).upper()
         if engine is None:
-            return {"symbol": symbol, "candles": [], "overlays": {}}
-        candles = engine.candles(timeframe, limit)
+            return {"symbol": symbol, "candles": [], "overlays": {},
+                    "timeframes": timeframes.as_dict(), "timeframe": tf}
+        candles = engine.candles(tf, limit)
         state = engine.state()
         signals = [
             s for s in engine.signals if s.symbol == symbol
         ][-5:]
         return {
             "symbol": symbol,
-            "timeframe": timeframe.upper(),
+            "timeframe": tf,
+            "timeframes": timeframes.as_dict(),
             "candles": [
                 {"time": b.time, "open": b.open, "high": b.high, "low": b.low,
                  "close": b.close} for b in candles
             ],
             "overlays": {
                 "bias": state["bias"],
+                "timeframes": state["timeframes"],
                 "swings": state["swings"],
-                "bos": state["m15_bos"],
+                "bos": state["ob_bos"],
+                "trend_bos": state["trend_bos"],
                 "order_blocks": [
                     ob.as_dict() | {"state": ob.state.value}
                     for ob in engine.obs[-12:]
@@ -731,11 +779,242 @@ class TradingService:
             },
             "signals": [
                 {
-                    "time": s.signal_time - 300, "direction": s.direction.value,
+                    "time": s.engulf_bar.time, "direction": s.direction.value,
                     "entry": s.entry_ref, "stop": s.stop_loss, "target": s.take_profit,
                 } for s in signals
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Instrument selection
+    # ------------------------------------------------------------------
+    def instruments(self) -> dict[str, Any]:
+        settings = self.store.settings
+        if not self._discovered:
+            self._refresh_symbols()
+        live = [normalize_signal(r) for r in self.db.list_signals("CLOSED", 10_000)]
+        live_by = metrics.by_instrument(live)
+        bt_rows, bt_run = self._backtest_rows()
+        bt_by = metrics.by_instrument(bt_rows)
+        oos_by: dict[str, dict[str, Any]] = {}
+        if bt_run:
+            oos = (bt_run.get("summary") or {}).get("out_of_sample") or {}
+            if oos.get("ok"):
+                for name, b in ((oos.get("out_of_sample") or {}).get("by_symbol") or {}).items():
+                    oos_by[name] = {
+                        "trades": b.get("trades", 0),
+                        "expectancy_r": b.get("avg_r", 0.0),
+                        "win_rate": b.get("win_rate", 0.0),
+                        "profit_factor": b.get("profit_factor"),
+                        "net": b.get("net", 0.0),
+                    }
+
+        if settings.symbols_configured:
+            selected = set(settings.monitored_symbols)
+        else:
+            selected = set(self._discovered)
+
+        names = sorted(self._discovered)
+        if settings.symbols_configured:
+            names += sorted(n for n in settings.monitored_symbols if n not in self._discovered)
+
+        rows = []
+        for name in names:
+            spec = self._discovered.get(name)
+            stats = live_by.get(name) or metrics.performance([])
+            bt_stats = bt_by.get(name) or metrics.performance([])
+            rec = recommend.classify(
+                stats, min_sample=settings.min_sample_trades,
+                oos_stats=oos_by.get(name),
+            )
+            rows.append({
+                "symbol": name,
+                "name": name,
+                "mt5_symbol": name,
+                "category": (_category_from_path(spec.path)
+                             if (spec and spec.path) else _instrument_category(name)),
+                "discovered": spec is not None,
+                "available": spec is not None and self.broker.connected,
+                "selected": name in selected,
+                "stats": stats,
+                "backtest": bt_stats,
+                "recommendation": rec.classification,
+                "reasons": rec.reasons,
+            })
+        return {
+            "instruments": rows,
+            "selected_count": sum(1 for r in rows if r["selected"]),
+            "discovered_count": len(self._discovered),
+            "configured": settings.symbols_configured,
+            "min_sample": settings.min_sample_trades,
+            "backtest_run": bt_run.get("id") if bt_run else None,
+        }
+
+    def update_instrument_selection(self, symbols: list[str], configured: bool,
+                                    actor: str) -> dict[str, Any]:
+        if not self._discovered:
+            self._refresh_symbols()
+        settings = self.store.settings
+        if configured:
+            known = set(self._discovered) | set(settings.monitored_symbols)
+            unknown = sorted(set(symbols) - known)
+            if unknown:
+                raise ConfigError(f"unknown instrument(s): {unknown}")
+            self.store.update({
+                "monitored_symbols": sorted(dict.fromkeys(symbols)),
+                "symbols_configured": True,
+            }, actor=actor)
+        else:
+            self.store.update({"symbols_configured": False}, actor=actor)
+        return self.instruments()
+
+    # ------------------------------------------------------------------
+    # Analytics
+    # ------------------------------------------------------------------
+    def _backtest_rows(self, run_id: str | None = None
+                       ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        run: dict[str, Any] | None = None
+        if run_id:
+            run = self.db.get_backtest(run_id)
+        else:
+            recent = self.db.list_backtests(limit=1)
+            if recent:
+                run = self.db.get_backtest(recent[0]["id"])
+        if run is None:
+            return [], None
+        rows = [normalize_backtest_trade(t) for t in (run.get("trades") or [])]
+        return rows, run
+
+    def trade_rows(self, source: str = "live",
+                   run_id: str | None = None) -> list[dict[str, Any]]:
+        if source == "backtest":
+            return self._backtest_rows(run_id)[0]
+        return [normalize_signal(r) for r in self.db.list_signals("CLOSED", 10_000)]
+
+    def analytics(self, source: str = "live", run_id: str | None = None) -> dict[str, Any]:
+        settings = self.store.settings
+        if source == "backtest":
+            rows, run = self._backtest_rows(run_id)
+        else:
+            rows, run = self.trade_rows("live"), None
+        initial = 0.0
+        if run:
+            initial = float((run.get("params") or {}).get("initial_balance") or 0.0)
+        data = metrics.aggregate(rows, min_sample=settings.min_sample_trades,
+                                 initial_balance=initial)
+        data["losses"] = summarize_losses(rows)
+        data["recommendations"] = recommend.classify_many(
+            data["by_instrument"], min_sample=settings.min_sample_trades)
+        data["source"] = source
+        data["min_sample"] = settings.min_sample_trades
+        data["run"] = None if run is None else {
+            "id": run.get("id"), "created_at": run.get("created_at"),
+            "params": run.get("params"), "summary": run.get("summary"),
+        }
+        return data
+
+    def loss_analysis(self, source: str = "live",
+                      run_id: str | None = None) -> dict[str, Any]:
+        rows = self.trade_rows(source, run_id)
+        return summarize_losses(rows) | {"source": source}
+
+    def trade_detail(self, signal_id: str) -> dict[str, Any] | None:
+        row = self.db.get(signal_id)
+        if row is None:
+            return None
+        trade = normalize_signal(row)
+        trade["classifications"] = classify_loss(trade)
+        trade["record"] = row
+        return trade
+
+    def trade_chart(self, signal_id: str, limit: int = 600) -> dict[str, Any]:
+        row = self.db.get(signal_id)
+        if row is None:
+            return {"available": False, "reason": "trade not found"}
+        engine = self._engines.get(row["symbol"])
+        if engine is None or not engine.bars:
+            return {"available": False,
+                    "reason": "instrument is not currently monitored or has no loaded history"}
+        payload = row.get("payload") or {}
+        anchors = [
+            (payload.get("meta") or {}).get("signal_time"),
+            (payload.get("confirmation") or {}).get("rejection", {}).get("time"),
+            (payload.get("confirmation") or {}).get("engulfing", {}).get("time"),
+        ]
+        epoch = None
+        for value in anchors:
+            when = metrics.parse_time(value)
+            if when is not None:
+                epoch = int(when.timestamp())
+                break
+        bars = engine.bars
+        if epoch is None:
+            epoch = bars[-1].time
+        index = next((i for i, b in enumerate(bars) if b.time >= epoch), None)
+        if index is None:
+            return {"available": False,
+                    "reason": "trade is older than the loaded candle history"}
+        half = max(20, limit // 2)
+        window = bars[max(0, index - half): index + half]
+        if not window:
+            return {"available": False, "reason": "no candles around this trade"}
+        ob = payload.get("ob") or {}
+        confirmation = payload.get("confirmation") or {}
+        return {
+            "available": True,
+            "symbol": row["symbol"],
+            "timeframe": "M5",
+            "candles": [
+                {"time": b.time, "open": b.open, "high": b.high, "low": b.low, "close": b.close}
+                for b in window
+            ],
+            "markers": {
+                "direction": row["direction"],
+                "ob_low": ob.get("low"), "ob_high": ob.get("high"),
+                "rejection_time": (confirmation.get("rejection") or {}).get("time"),
+                "engulf_time": (confirmation.get("engulfing") or {}).get("time"),
+                "entry": row.get("entry"), "sl": row.get("sl"), "tp": row.get("tp"),
+                "exit": row.get("close_price"), "exit_reason": row.get("close_reason"),
+            },
+        }
+
+    def compare_backtests(self, ids: list[str]) -> dict[str, Any]:
+        runs = []
+        for run_id in ids[:4]:
+            run = self.db.get_backtest(run_id)
+            if run:
+                runs.append(run)
+        keys = ("net_profit", "trades", "win_rate", "profit_factor",
+                "expectancy_r", "max_drawdown", "max_drawdown_pct", "return_pct")
+        table = {
+            key: [{"id": r["id"], "value": (r.get("summary") or {}).get(key)}
+                  for r in runs]
+            for key in keys
+        }
+        table["trade_direction"] = [
+            {"id": r["id"],
+             "value": ((r.get("params") or {}).get("trade_direction")
+                       or (r.get("summary") or {}).get("trade_direction"))}
+            for r in runs
+        ]
+        return {"runs": [{"id": r["id"], "created_at": r["created_at"],
+                          "summary": r.get("summary"),
+                          "timeframes": ((r.get("params") or {}).get("timeframes")
+                                         or (r.get("summary") or {}).get("timeframes")),
+                          "trade_direction": ((r.get("params") or {}).get("trade_direction")
+                                              or (r.get("summary") or {}).get("trade_direction"))}
+                         for r in runs],
+                "metrics": table}
+
+    def backtest_export(self, run_id: str, fmt: str = "json") -> dict[str, Any] | None:
+        run = self.db.get_backtest(run_id)
+        if run is None:
+            return None
+        if fmt.lower() == "csv":
+            return {"content": exports.backtest_csv(run), "media_type": "text/csv",
+                    "filename": f"backtest-{run_id}.csv"}
+        return {"content": exports.backtest_json(run), "media_type": "application/json",
+                "filename": f"backtest-{run_id}.json"}
 
     def _sim_clock(self) -> int | None:
         if self.broker.name != "sim":
@@ -791,7 +1070,11 @@ class TradingService:
     # ------------------------------------------------------------------
     async def run_backtest_async(self, symbols: list[str] | None = None,
                                  bars: int | None = None,
-                                 initial_balance: float | None = None) -> dict[str, Any]:
+                                 initial_balance: float | None = None,
+                                 commission_per_lot: float | None = None,
+                                 slippage_points: float | None = None,
+                                 oos_ratio: float = 0.0,
+                                 walk_forward_folds: int = 0) -> dict[str, Any]:
         settings = self.store.settings
         chosen = symbols or self._symbols
         count = bars or settings.history_bars
@@ -819,6 +1102,9 @@ class TradingService:
         except Exception:  # noqa: BLE001
             balance = initial_balance or 10000.0
 
+        commission = (settings.commission_per_lot if commission_per_lot is None
+                      else commission_per_lot)
+        slippage = settings.slippage_points if slippage_points is None else slippage_points
         result = await asyncio.to_thread(
             run_backtest,
             params=settings.strategy_params(),
@@ -826,6 +1112,10 @@ class TradingService:
             specs={s: self._specs[s] for s in data if s in self._specs},
             data=data,
             initial_balance=balance,
+            commission_per_lot=commission,
+            slippage_points=slippage,
+            oos_ratio=oos_ratio,
+            walk_forward_folds=walk_forward_folds,
         )
         params = {
             "symbols": list(data), "bars": {s: len(b) for s, b in data.items()},
@@ -833,9 +1123,16 @@ class TradingService:
             "min_rr": settings.min_rr, "atr_sl_mult": settings.atr_sl_mult,
             "atr_vol_filter_enabled": settings.atr_vol_filter_enabled,
             "atr_sl_buffer_enabled": settings.atr_sl_buffer_enabled,
+            "commission_per_lot": commission, "slippage_points": slippage,
+            "oos_ratio": oos_ratio, "walk_forward_folds": walk_forward_folds,
+            "timeframes": settings.timeframes().as_dict(),
+            "trade_direction": settings.trade_direction,
+            "breaker_blocks_enabled": settings.breaker_blocks_enabled,
+            "engine_version": "2.0",
             "config_hash": settings.config_hash(),
         }
-        self.db.save_backtest(result["id"], params, result["summary"], result["trades"])
+        self.db.save_backtest(result["id"], params, _stored_summary(result["summary"]),
+                              result["trades"])
         self.db.audit("backtest_completed", detail={
             "id": result["id"], "symbols": len(data), "trades": result["summary"]["trades"],
         })
@@ -861,6 +1158,41 @@ class TradingService:
             asyncio.get_running_loop().create_task(self._notify_message(text))
         except RuntimeError:
             pass
+
+
+def _downsample(points: list[dict[str, Any]], limit: int = 400) -> list[dict[str, Any]]:
+    if len(points) <= limit:
+        return points
+    step = len(points) / limit
+    out = [points[int(i * step)] for i in range(limit)]
+    out[-1] = points[-1]
+    return out
+
+
+def _stored_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Persist a compact summary; full curves are only needed for the live response."""
+    stored = dict(summary)
+    for key in ("equity_curve", "drawdown_curve"):
+        if isinstance(stored.get(key), list):
+            stored[key] = _downsample(stored[key])
+    return stored
+
+
+def _category_from_path(path: str) -> str:
+    parts = [part for part in path.replace("/", "\\").split("\\") if part]
+    return parts[0] if parts else ""
+
+
+def _instrument_category(name: str) -> str:
+    if "Boom" in name:
+        return "Boom"
+    if "Crash" in name:
+        return "Crash"
+    if "(1s)" in name:
+        return "Volatility 1s"
+    if name.startswith("Volatility"):
+        return "Volatility"
+    return "Synthetic"
 
 
 def _bar_payload(bar) -> dict[str, Any]:

@@ -103,6 +103,9 @@ class Database:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(signals)")}
         if "dedupe_key" not in cols:
             self._conn.execute("ALTER TABLE signals ADD COLUMN dedupe_key TEXT")
+        if "opened_at" not in cols:
+            # Additive migration: older rows keep NULL rather than a guessed time.
+            self._conn.execute("ALTER TABLE signals ADD COLUMN opened_at TEXT")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_dedupe ON signals(dedupe_key)"
         )
@@ -288,11 +291,13 @@ class Database:
 
     def mark_open(self, signal_id: str, *, entry: float, sl: float, tp: float, volume: float,
                   risk_money: float, rr: float, ticket: int | None) -> None:
+        now = iso(now_utc())
         with self.tx() as conn:
             conn.execute(
                 """UPDATE signals SET status='OPEN', entry=?, sl=?, tp=?, volume=?,
-                   risk_money=?, rr=?, ticket=?, updated_at=? WHERE id=? AND status='EXECUTING'""",
-                (entry, sl, tp, volume, risk_money, rr, ticket, iso(now_utc()), signal_id),
+                   risk_money=?, rr=?, ticket=?, opened_at=?, updated_at=?
+                   WHERE id=? AND status='EXECUTING'""",
+                (entry, sl, tp, volume, risk_money, rr, ticket, now, now, signal_id),
             )
 
     def close_signal(self, signal_id: str, *, pnl: float, close_price: float,

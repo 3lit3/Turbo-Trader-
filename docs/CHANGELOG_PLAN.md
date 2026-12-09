@@ -26,7 +26,7 @@
 - `_TimeframeAggregator` (M5 → M15/H1 closed candles).
 - `select_swing_target` (most recent confirmed swing on the correct side).
 - `volatility_allowed` (ATR filter toggle).
-- Engine M15 management (invalidation/expiry) and M5 interaction.
+- Engine M15 management (invalidation/mitigation) and M5 interaction.
 - Chart viewport helpers (pan/zoom/pinch/crosshair/load-older).
 
 ## 4. Potential conflicts
@@ -34,7 +34,7 @@
 - `RawSignal` timestamps assumed 1H (`-3600` in trading.py).
 - Sim broker generated H1; now M5 (clock speed preserved by generating 12 M5
   bars per configured simulated hour).
-- `ob_max_age_bars` / `max_confirm_bars` now count M15 / M5 bars.
+- Entry paths are independent (rejection or engulfing); no engulfing window, and order blocks have no bar-count expiry.
 - Existing pattern tests must still satisfy the 50% penetration rule.
 
 ## 5. Tests per change

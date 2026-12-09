@@ -1,6 +1,7 @@
 """Backtest performance metrics."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from statistics import mean
 from typing import Any
 
@@ -9,14 +10,34 @@ def _bucket(trades: list[dict[str, Any]], key: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for trade in trades:
         name = str(trade.get(key))
-        b = out.setdefault(name, {"trades": 0, "wins": 0, "net": 0.0})
+        b = out.setdefault(name, {"trades": 0, "wins": 0, "net": 0.0, "r_sum": 0.0,
+                                  "gross_profit": 0.0, "gross_loss": 0.0})
         b["trades"] += 1
         b["wins"] += 1 if trade["pnl"] > 0 else 0
         b["net"] += trade["pnl"]
+        b["r_sum"] += trade.get("r_multiple") or 0.0
+        if trade["pnl"] > 0:
+            b["gross_profit"] += trade["pnl"]
+        else:
+            b["gross_loss"] += abs(trade["pnl"])
     for b in out.values():
         b["win_rate"] = round(100.0 * b["wins"] / b["trades"], 2) if b["trades"] else 0.0
         b["net"] = round(b["net"], 2)
+        b["avg_r"] = round(b["r_sum"] / b["trades"], 3) if b["trades"] else 0.0
+        b["profit_factor"] = (round(b["gross_profit"] / b["gross_loss"], 2)
+                              if b["gross_loss"] > 0 else None)
+        del b["r_sum"], b["gross_profit"], b["gross_loss"]
     return out
+
+
+def _date_key(epoch: int | None, kind: str) -> str:
+    if not epoch:
+        return "unknown"
+    when = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    if kind == "day":
+        return when.strftime("%Y-%m-%d")
+    year, week, _ = when.isocalendar()
+    return f"{year}-W{week:02d}"
 
 
 def summarize(
@@ -35,13 +56,30 @@ def summarize(
     peak = initial_balance
     max_dd = 0.0
     max_dd_pct = 0.0
+    peak_time = None
+    longest_recovery = 0.0
+    drawdown_curve: list[dict[str, Any]] = []
     for point in equity_curve:
         eq = point["equity"]
-        peak = max(peak, eq)
+        if eq > peak:
+            if peak_time is not None and point.get("time"):
+                longest_recovery = max(longest_recovery,
+                                       (point["time"] - peak_time) / 3600.0)
+            peak = eq
+            peak_time = point.get("time")
         dd = peak - eq
         if dd > max_dd:
             max_dd = dd
             max_dd_pct = 100.0 * dd / peak if peak else 0.0
+        drawdown_curve.append({"time": point.get("time"), "drawdown": round(dd, 2)})
+
+    worst_streak = streak = 0
+    for trade in trades:
+        if trade["pnl"] <= 0:
+            streak += 1
+            worst_streak = max(worst_streak, streak)
+        else:
+            streak = 0
 
     avg_hold = mean([t["duration_bars"] for t in trades]) if trades else 0.0
 
@@ -62,12 +100,17 @@ def summarize(
         "avg_r_multiple": round(mean(rs), 3) if rs else 0.0,
         "max_drawdown": round(max_dd, 2),
         "max_drawdown_pct": round(max_dd_pct, 2),
+        "max_consecutive_losses": worst_streak,
+        "longest_recovery_hours": round(longest_recovery, 2),
         "avg_duration_bars": round(avg_hold, 1),
         "by_direction": _bucket(trades, "direction"),
         "by_symbol": _bucket(trades, "symbol"),
         "by_regime": _bucket(trades, "regime"),
+        "daily": _bucket([{**t, "day": _date_key(t.get("exit_time"), "day")} for t in trades], "day"),
+        "weekly": _bucket([{**t, "week": _date_key(t.get("exit_time"), "week")} for t in trades], "week"),
         "funnel": funnel or {},
         "equity_curve": equity_curve,
+        "drawdown_curve": drawdown_curve,
         "notes": [
             "Simulated results only; not a guarantee of future performance.",
             "Entries use next-bar open with configured spread; intrabar SL is assumed "

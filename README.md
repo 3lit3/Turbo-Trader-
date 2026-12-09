@@ -13,28 +13,117 @@ model, LLM, or randomness participates in the decision path.
 
 ## What it does
 
-1. **1H trend** — confirmed swing structure (HH/HL vs LH/LL) plus
+1. **Trend** — confirmed swing structure (HH/HL vs LH/LL) plus
    close-based Break of Structure (BOS) with an ATR buffer.
-2. **15M order blocks** — only created when a 15M BOS is accompanied by real
+2. **Order blocks** — only created when a BOS is accompanied by real
    **displacement** (body and leg measured in ATR). The order block is the last
-   opposite candle before the displacement leg. A completed 15M candle closing
-   beyond the zone invalidates it (a wick alone does not).
-3. **5M retracement + confirmation** — price must trade back into the 15M order
-   block, print a **rejection candle** whose wick penetrates at least 50% of the
-   zone height (wick + close location filters), then an **engulfing candle**
-   within a configurable window. The signal is emitted only after the engulfing
-   candle closes.
+   opposite candle before the displacement leg. Order blocks do **not** expire
+   after a number of candles: an untouched block stays valid indefinitely. A
+   completed order-block candle closing beyond the zone structurally
+   invalidates it (a wick alone does not).
+3. **Retracement + one of two independent entry paths** — price must trade back
+   into the order block. Then either:
+   - **Rejection** — a **rejection candle** closes (wick penetrates at least 50%
+     of the zone height, plus wick, close-location and body filters). The
+     proposal is generated immediately on that close; no engulfing candle is
+     required or awaited.
+   - **Engulfing** — a complete **engulfing pattern** (body-engulfing the
+     previous entry candle, on the correct side of the zone) closes. No
+     rejection candle is required.
+
+   A qualifying rejection takes priority on its bar. The first touch of the
+   zone (even a partial wick) is recorded as mitigation; once the first
+   interaction ends without a proposal, the mitigated block can never propose
+   again. Mitigation and structural invalidation are recorded as separate
+   events with reason and timestamp.
 4. **Risk** — ATR-based stop (optional), volatility regime filter (optional),
    instrument-aware position sizing from `tick_size` / `tick_value_loss`,
    aggregate risk cap, concurrent-trade cap, per-symbol cap, spread cap.
-5. **Take profit** — the most recent confirmed 1H swing on the correct side of
-   entry, provided it clears the minimum R:R.
+5. **Take profit** — the most recent confirmed trend-timeframe swing on the
+   correct side of entry, provided it clears the minimum R:R.
 6. **Manual approval** — a proposal is single-use and revalidated (price drift,
    spread, R:R, bias, risk capacity) immediately before the order is sent.
 7. **Audit trail** — every setup, skip, approval, rejection, execution, close and
    config change is persisted to SQLite.
 8. **Backtesting** — the same `SymbolEngine` replays history bar-by-bar with
    next-bar fills, spread, and conservative SL-before-TP assumptions.
+
+### Selectable timeframe configurations
+
+Choose exactly one complete configuration in **Risk Settings → Timeframe
+configuration**. All three timeframes move together; they are never mixed:
+
+| Option | Trend | Order block | Entry confirmation |
+| --- | --- | --- | --- |
+| **A** (default, current) | 1H | 15M | 5M |
+| **B** (original) | 4H | 1H | 15M |
+
+Every timeframe is derived from the same closed M5 data stream, so switching
+configuration never changes the broker feed. Rejection and engulfing logic run
+on the selected entry timeframe (5M for A, 15M for B). The selected
+configuration is shown in the header and stored with every signal, proposal,
+executed trade and backtest; historical records keep the configuration they were
+generated under.
+
+### Selectable trade direction
+
+Choose exactly one option in **Risk Settings → Trade direction**:
+
+| Option | Stored code | Behaviour |
+| --- | --- | --- |
+| Both (BUY & SELL) — default | `BOTH` | Proposals in either direction when all conditions are met |
+| Bullish Only (BUY) | `BULL` | BUY proposals only; SELL proposals are suppressed |
+| Bearish Only (SELL) | `BEAR` | SELL proposals only; BUY proposals are suppressed |
+
+Both sides are still analysed (order blocks keep forming, invalidating and
+expiring); the filter is applied before a proposal is generated. It works with
+either timeframe configuration and never changes trend identification, order
+block detection, rejection or engulfing rules. Changing it never closes open
+positions or cancels approved trades. The setting is stored with every signal,
+proposal, executed trade and backtest, and is shown in backtest history,
+results and comparisons.
+
+### Breaker block reversals (optional, default OFF)
+
+**Risk Settings → Enable breaker block reversals** extends the same strategy:
+
+- A bullish OB that is structurally invalidated by a completed OB-timeframe
+  close below its lower boundary becomes a **bearish breaker block**; a
+  bearish OB broken by a close above its upper boundary becomes a **bullish
+  breaker block**.
+- The breaker is a newly formed opposite-direction OB over the failed zone. It
+  is then traded with the unchanged mitigation and rejection-or-engulfing entry
+  logic, trend filter and direction selector.
+- When OFF, standard OB identification and entry behaviour is exactly as
+  before; no breaker setups are generated.
+
+The toggle is persisted, included in the config hash, and recorded with every
+signal, trade and backtest.
+
+### Version 2 additions
+
+- **Instrument Selection** page: dynamically discovered MT5 instruments with
+  independent checkboxes, select/deselect all, saved selections and a visible
+  count. An unconfigured selection monitors everything discovered; an explicitly
+  empty selection monitors nothing (it never silently falls back to all).
+- **Instrument recommendations**: `PROMISING`, `NEEDS REVIEW` or
+  `INSUFFICIENT DATA`, based on sample size, win rate, profit factor, net P/L,
+  expectancy, drawdown and out-of-sample evidence when available. Advisory only;
+  it never changes your selection.
+- **Analytics** page: instrument, direction, volatility-regime, setup-quality,
+  equity/drawdown, hour/weekday/session and daily/weekly breakdowns, with a
+  Live/Demo vs Backtest source switch and reliability flags for small samples.
+- **Loss Analysis** page: deterministic categories (trend, order block,
+  rejection, engulfing, late entry, stop distance, target, spread, volatility,
+  unclassified), each labelled *confirmed* or *possible* and aggregated by
+  instrument and direction.
+- **Trade Explorer**: full diagnostics for any signal plus a scrollable,
+  zoomable 5M chart around the trade with order-block, rejection, engulfing,
+  entry, SL, TP and exit markers.
+- **Backtest upgrades**: commission and slippage assumptions, out-of-sample
+  split, sequential walk-forward folds, per-instrument/direction/regime
+  breakdowns, loss classification, drawdown/equity curves, run comparison and
+  CSV/JSON export. Every run stores its configuration and engine version.
 
 ---
 
@@ -141,19 +230,21 @@ a `config_hash`, persisted in SQLite, and audited.
 
 Key defaults:
 
-| Area | Default |
+| Area | Default (Option A) |
 | --- | --- |
-| Trend timeframe | `1H` |
-| Order-block timeframe | `15M` |
-| Entry timeframe | `5M` |
-| Swing confirmation | `k = 2` bars (1H and 15M) |
+| Trend timeframe | `1H` (Option B: `4H`) |
+| Order-block timeframe | `15M` (Option B: `1H`) |
+| Entry timeframe | `5M` (Option B: `15M`) |
+| Trade direction | Both (`BOTH`); `BULL` = BUY only, `BEAR` = SELL only |
+| Breaker block reversals | Off (`breaker_blocks_enabled=false`) |
+| Swing confirmation | `k = 2` bars per role timeframe (`swing_k_h1`, `swing_k_m15`, `swing_k_h4`) |
 | BOS buffer | `0.10 × ATR` |
 | Displacement | body `≥ 0.8 × ATR`, leg `≥ 1.5 × ATR` |
-| Order block | last opposite candle, full range, 50-bar (15M) expiry |
+| Order block | last opposite candle, full range, no bar-count expiry; first touch mitigates |
 | Rejection | wick `≥ 50%`, close location `≥ 50%`, `≥ 50%` zone penetration, with-trend body |
-| Engulfing | larger body within 2 (5M) bars, body-engulfs-body |
+| Engulfing | independent entry path: larger body than the previous entry candle, body-engulfs-body, on the correct side of the zone |
 | Stop loss | order block edge ± `0.25 × ATR` (ATR buffer) or `0.25 × ATR` minimum safety buffer |
-| Take profit | most recent confirmed 1H swing on the correct side |
+| Take profit | most recent confirmed trend-timeframe swing on the correct side |
 | Minimum R:R | `1.5` |
 | Risk per trade | `1%` |
 | Aggregate risk cap | `3%` |
@@ -216,6 +307,7 @@ backend/
   broker/sim.py             Deterministic simulated broker
   broker/mt5.py             MetaTrader 5 adapter
   backtesting/              Event-driven backtester + metrics
+  analytics/                Metrics, recommendations, losses, diagnostics, exports
   services/config_store.py  Persisted, validated runtime settings
   services/trading.py       Orchestration, approval, reconciliation, API models
   notifications/telegram.py Telegram polling, approvals, summaries
@@ -240,13 +332,53 @@ PROPOSED ──approve──▶ EXECUTING ──order ok──▶ OPEN ──SL/
 
 ## Backtesting notes
 
-- Signals are generated on a closed bar and filled at the **next bar open**.
-- Spread is applied on entry and on sell-side exits.
-- If both SL and TP are touched inside one bar, **SL is assumed first**.
+Signals are generated on a closed bar and filled at the **next bar open**.
+Spread is applied on entry and on sell-side exits. If both SL and TP are touched
+inside one bar, **SL is assumed first**. Signals are queued in memory and only
+executed if risk capacity allows at fill time, mirroring the live approval
+constraints. The stored summary keeps a downsampled equity curve; the full curve
+is returned by the run response, and exports are available as CSV or JSON.
+
+### What each field actually does
+
+| Field | Meaning | Practical note |
+| --- | --- | --- |
+| **Bars per symbol** | Number of **M5** candles replayed for each selected instrument. | `6000` ≈ 21 days of continuous synthetic data, `12000` ≈ 42 days, `20000` ≈ 69 days. The strategy warms up on this same data, so fewer than ~3000 bars leaves too little room for signals. |
+| **Initial balance** | Starting equity for sizing and the equity curve. | Risk is percentage-based, so this mostly changes position volume and absolute P/L, not the trade count. Keep `10000` for comparability. |
+| **Commission / lot** | Flat cost charged **once per position** (treat it as a round-turn cost) at entry. | Deriv synthetic indices are spread-priced, so `0` is realistic. Use `0.5`–`2` only to stress-test a broker that charges commission. |
+| **Slippage (points)** | Adverse price movement applied at **entry only**. | `0` is the baseline. Stress with `1`–`5` points; 1-second indices need more because their prices move faster. |
+| **Out-of-sample** | Splits the timeline; indicators warm up on the earlier data but trades are only counted in the test window. | `30%` is a sensible default. Requires at least ~100 M5 bars. The in-sample and out-of-sample segments are reported separately. |
+| **Walk-forward folds** | Splits the post-warm-up timeline into sequential out-of-sample folds, all with **fixed parameters** (no optimisation). | Use `4` for a standard check, `6`–`8` on 20000 bars. Needs enough bars; the page reports "not enough bars" rather than faking it. |
+
+The backtest always uses the instruments **currently selected on the Instruments
+page** and the **live strategy/risk settings**. Changing instrument selection
+changes which symbols replay, never the rules.
+
+### Recommended presets
+
+| Goal | Bars | Commission | Slippage | OOS | Folds |
+| --- | --- | --- | --- | --- | --- |
+| Quick smoke test | `3000` | `0` | `0` | Off | `0` |
+| Normal evaluation | `12000` | `0` | `1` | `30%` | `4` |
+| Conservative / stress | `20000` | `0.5` | `3` | `30%` | `6` |
+| Cost sensitivity check | same bars as baseline | `0` → `1` | `0` → `5` | Off | `0` |
+
+**How to read it**
+
+- A single run is a sample, not a verdict. Compare the **in-sample** and
+  **out-of-sample** blocks: if out-of-sample collapses while in-sample looks
+  strong, the result is likely curve-fit noise.
+- Walk-forward folds should be broadly consistent. Two strong folds and one
+  deeply negative fold is a warning, not a green light.
+- Check `funnel` on the summary card: many `skipped_rr` or `skipped_levels`
+  entries mean costs or gaps are blocking entries, so the trade count is not
+  representative.
+- Treat any instrument with fewer than `MIN_SAMPLE_TRADES` closed trades as
+  `INSUFFICIENT DATA` in the Instruments/Recommendations view — a backtest
+  alone does not upgrade it.
 - Synthetic indices are broker-generated; a positive backtest is **not**
-  evidence of a durable edge. Results are descriptive, not predictive.
-- Signals are queued in memory and only executed if risk capacity allows at fill
-  time, mirroring the live approval constraints.
+  evidence of a durable edge. Results are descriptive, not predictive. Do not
+  tune strategy parameters until the backtest looks good.
 
 ---
 
@@ -268,6 +400,17 @@ PROPOSED ──approve──▶ EXECUTING ──order ok──▶ OPEN ──SL/
   the broker's real session calendar.
 - **No account-level stop-out guard** beyond the aggregate risk cap, equity
   drawdown display, and kill switch.
+- **Analytics are descriptive** — recommendations and time/setup breakdowns
+  never change strategy parameters or instrument selection automatically.
+- **Historical equity is realized-only** — intratrade equity was never stored,
+  so equity curves are reconstructed from closed trades (open floating P/L is
+  shown on the Overview page instead).
+- **Trade explorer charts** are limited to the M5 history currently loaded by
+  the running engine (about 20 days); older trades show the full diagnostic
+  record without a chart. Backtest trades have no per-trade chart.
+- **Instrument recommendations require a real sample** - with fewer than
+  `MIN_SAMPLE_TRADES` completed trades an instrument is always `INSUFFICIENT
+  DATA`, regardless of its backtest results.
 
 ---
 

@@ -16,6 +16,8 @@
       </div>
     </div>
     <div class="topbar-status">
+      <span id="tfBadge" class="badge badge-muted" title="Selected timeframe configuration">CFG —</span>
+      <span id="dirBadge" class="badge badge-muted" title="Selected trade direction filter">DIR —</span>
       <span id="modeBadge" class="badge badge-muted">…</span>
       <span id="connBadge" class="badge badge-muted">…</span>
       <span id="clockBadge" class="badge badge-muted mono">—</span>
@@ -31,6 +33,10 @@
     <button class="tab" data-tab="signals">Signals <span id="signalCount" class="pill">0</span></button>
     <button class="tab" data-tab="chart">Chart</button>
     <button class="tab" data-tab="positions">Open Trades</button>
+    <button class="tab" data-tab="instruments">Instruments</button>
+    <button class="tab" data-tab="analytics">Analytics</button>
+    <button class="tab" data-tab="losses">Loss Analysis</button>
+    <button class="tab" data-tab="explorer">Trade Explorer</button>
     <button class="tab" data-tab="risk">Risk Settings</button>
     <button class="tab" data-tab="backtest">Backtest</button>
     <button class="tab" data-tab="logs">Activity</button>
@@ -77,7 +83,6 @@
           <option value="valid_setup">Valid setup</option>
           <option value="waiting_retracement">Waiting retracement</option>
           <option value="waiting_confirmation">Waiting confirmation</option>
-          <option value="waiting_engulf">Waiting engulf</option>
           <option value="no_setup">No active setup</option>
         </select>
         <span class="muted" id="scanSummary"></span>
@@ -86,7 +91,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th>Instrument</th><th>Price</th><th>1H bias</th><th>ATR</th>
+              <th>Instrument</th><th>Price</th><th id="scanBiasHead">1H bias</th><th>ATR</th>
               <th>Volatility</th><th>Order block</th><th>Status</th>
             </tr>
           </thead>
@@ -130,11 +135,11 @@
         <canvas id="chartCanvas"></canvas>
       </div>
       <div class="card wide" id="chartLegend">
-        <span class="legend"><i class="sw sw-ob"></i> 15M order block</span>
+        <span class="legend"><i class="sw sw-ob"></i> <span id="legendOb">15M order block</span></span>
         <span class="legend"><i class="sw sw-entry"></i> Entry</span>
         <span class="legend"><i class="sw sw-sl"></i> Stop loss</span>
         <span class="legend"><i class="sw sw-tp"></i> Take profit</span>
-        <span class="legend"><i class="sw sw-swing"></i> Confirmed 1H swing</span>
+        <span class="legend"><i class="sw sw-swing"></i> <span id="legendSwing">Confirmed 1H swing</span></span>
         <span class="legend muted">Drag to pan · wheel / pinch to zoom · crosshair to inspect</span>
       </div>
     </section>
@@ -149,6 +154,145 @@
           </thead>
           <tbody id="posBody"><tr><td colspan="10" class="empty">Loading positions…</td></tr></tbody>
         </table>
+      </div>
+    </section>
+
+    <!-- ================= INSTRUMENTS ================= -->
+    <section id="tab-instruments" class="tab-panel">
+      <div class="card wide">
+        <div class="card-head">
+          <h2>Instrument selection</h2>
+          <span class="muted" id="instMeta"></span>
+        </div>
+        <p class="muted">Only selected instruments are scanned. Changing the selection never changes the strategy.</p>
+        <div class="toolbar">
+          <button id="instAll" class="btn btn-ghost btn-sm" type="button">Select all</button>
+          <button id="instNone" class="btn btn-ghost btn-sm" type="button">Deselect all</button>
+          <button id="instSave" class="btn btn-primary btn-sm" type="button">Save selection</button>
+          <button id="instReload" class="btn btn-ghost btn-sm" type="button">Reload saved</button>
+          <span class="muted" id="instCount">0 selected</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th></th><th>Instrument</th><th>MT5 symbol</th><th>Category</th><th>Status</th>
+                <th class="num">Trades</th><th class="num">Win rate</th><th class="num">PF</th>
+                <th class="num">Net P/L</th><th class="num">Expectancy</th><th class="num">Max DD</th>
+                <th>Recommendation</th>
+              </tr>
+            </thead>
+            <tbody id="instBody"><tr><td colspan="12" class="empty">Loading instruments…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="muted" id="instNotes"></p>
+      </div>
+    </section>
+
+    <!-- ================= ANALYTICS ================= -->
+    <section id="tab-analytics" class="tab-panel">
+      <div class="toolbar">
+        <div class="seg" id="anSource">
+          <button class="seg-btn active" data-source="live">Live / Demo</button>
+          <button class="seg-btn" data-source="backtest">Backtest</button>
+        </div>
+        <select id="anRun" class="input"></select>
+        <label class="field"><span>Min sample</span>
+          <input id="anMinSample" class="input" type="number" min="1" max="500" value="20" />
+        </label>
+        <button id="anRefresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        <span class="muted" id="anMeta"></span>
+      </div>
+      <div class="grid cards" id="anCards"></div>
+      <div class="card wide">
+        <div class="card-head"><h2>Equity &amp; drawdown</h2><span class="muted">Realized results only</span></div>
+        <canvas id="anCurve" class="curve-canvas"></canvas>
+      </div>
+      <div class="card wide">
+        <div class="card-head"><h2>Instrument performance</h2><span class="muted">Click a header to sort</span></div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead id="anInstHead"></thead>
+            <tbody id="anInstBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="grid two">
+        <div class="card"><div class="card-head"><h2>Direction</h2></div>
+          <table class="data-table compact"><tbody id="anDir"></tbody></table></div>
+        <div class="card"><div class="card-head"><h2>Volatility regime</h2></div>
+          <table class="data-table compact"><tbody id="anRegime"></tbody></table></div>
+      </div>
+      <div class="card wide">
+        <div class="card-head"><h2>Setup-quality analysis</h2><span class="muted">Analysis only · nothing is changed automatically</span></div>
+        <div id="anQuality" class="stack"></div>
+      </div>
+      <div class="grid two">
+        <div class="card"><div class="card-head"><h2>By hour (UTC)</h2></div>
+          <table class="data-table compact"><tbody id="anHour"></tbody></table></div>
+        <div class="card"><div class="card-head"><h2>By weekday / session</h2></div>
+          <table class="data-table compact"><tbody id="anWeekday"></tbody></table></div>
+      </div>
+      <div class="card wide">
+        <div class="card-head"><h2>Daily &amp; weekly performance</h2></div>
+        <div class="table-wrap"><table class="data-table compact"><tbody id="anDaily"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- ================= LOSS ANALYSIS ================= -->
+    <section id="tab-losses" class="tab-panel">
+      <div class="toolbar">
+        <div class="seg" id="lossSource">
+          <button class="seg-btn active" data-source="live">Live / Demo</button>
+          <button class="seg-btn" data-source="backtest">Backtest</button>
+        </div>
+        <select id="lossRun" class="input"></select>
+        <button id="lossRefresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        <span class="muted" id="lossMeta"></span>
+      </div>
+      <div class="grid cards" id="lossCards"></div>
+      <div class="card wide">
+        <div class="card-head"><h2>Loss categories</h2><span class="muted">A trade can have several factors</span></div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead><tr><th>Category</th><th class="num">Confirmed</th><th class="num">Possible</th>
+              <th class="num">% of losses</th><th class="num">Net loss</th><th class="num">Avg R</th>
+              <th>By instrument</th><th>By direction</th></tr></thead>
+            <tbody id="lossCats"><tr><td colspan="8" class="empty">No losses recorded.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card wide">
+        <div class="card-head"><h2>Losing trades</h2><span class="muted">Click a trade to inspect it</span></div>
+        <div id="lossTrades" class="stack"></div>
+      </div>
+    </section>
+
+    <!-- ================= TRADE EXPLORER ================= -->
+    <section id="tab-explorer" class="tab-panel">
+      <div class="toolbar">
+        <select id="exFilter" class="input">
+          <option value="">All signals</option>
+          <option value="CLOSED">Closed</option>
+          <option value="OPEN">Open</option>
+          <option value="PROPOSED">Awaiting approval</option>
+          <option value="REJECTED">Rejected</option>
+          <option value="STALE">Stale</option>
+          <option value="FAILED">Failed</option>
+        </select>
+        <input id="exSearch" class="input" type="search" placeholder="Filter symbol or id…" />
+        <button id="exRefresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        <span class="muted" id="exCount"></span>
+      </div>
+      <div class="explorer-grid">
+        <div class="card explorer-list">
+          <div class="card-head"><h2>Trades</h2></div>
+          <div class="table-wrap"><table class="data-table compact"><tbody id="exList">
+            <tr><td class="empty">Loading trades…</td></tr></tbody></table></div>
+        </div>
+        <div class="card" id="exDetail">
+          <p class="empty">Select a trade to inspect its diagnostics and chart.</p>
+        </div>
       </div>
     </section>
 
@@ -178,16 +322,40 @@
         </p>
         <div class="toolbar">
           <label class="field"><span>Bars per symbol</span>
-            <input id="btBars" class="input" type="number" min="300" max="20000" value="1500" />
+            <input id="btBars" class="input" type="number" min="300" max="20000" value="6000" />
           </label>
           <label class="field"><span>Initial balance</span>
             <input id="btBalance" class="input" type="number" min="100" value="10000" />
+          </label>
+          <label class="field"><span>Commission / lot</span>
+            <input id="btCommission" class="input" type="number" min="0" step="any" value="0" />
+          </label>
+          <label class="field"><span>Slippage (points)</span>
+            <input id="btSlippage" class="input" type="number" min="0" step="any" value="0" />
+          </label>
+          <label class="field"><span>Out-of-sample</span>
+            <select id="btOos" class="input">
+              <option value="0">Off</option>
+              <option value="0.3">30% test</option>
+              <option value="0.2">20% test</option>
+              <option value="0.4">40% test</option>
+            </select>
+          </label>
+          <label class="field"><span>Walk-forward folds</span>
+            <input id="btWf" class="input" type="number" min="0" max="8" value="0" />
           </label>
           <button class="btn btn-primary" id="btRun">Run backtest</button>
           <span class="muted" id="btStatus"></span>
         </div>
       </div>
       <div id="btResults" class="stack"></div>
+      <div class="card wide">
+        <div class="card-head"><h2>Saved runs</h2>
+          <button id="btCompare" class="btn btn-sm btn-ghost" type="button">Compare selected</button>
+        </div>
+        <p class="muted">Same engine as live. Every run keeps its configuration and strategy version.</p>
+        <div id="btHistory" class="stack"></div>
+      </div>
     </section>
 
     <!-- ================= LOGS ================= -->

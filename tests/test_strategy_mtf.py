@@ -26,9 +26,7 @@ def _settings(**overrides) -> Settings:
         disp_body_atr=0.1,
         disp_leg_atr=0.2,
         ob_lookback_bars=5,
-        ob_max_age_bars=5,
         reject_min_penetration=0.5,
-        max_confirm_bars=2,
         min_rr=1.5,
         max_sl_atr=10.0,
         min_sl_atr=0.25,
@@ -46,7 +44,10 @@ def _prepare(setup: list[Bar], settings: Settings):
     engine = SymbolEngine("TEST", settings.strategy_params())
     history = m5_history()
     feed(engine, history)
-    setup_bars = m5(setup, 3, start_time=next_time(history))
+    # Feed only through the BOS candle. The final retracement candle in the
+    # fixture is a first touch; each test supplies its own first-touch
+    # rejection/engulfing sequence instead.
+    setup_bars = m5(setup[:-1], 3, start_time=next_time(history))
     feed(engine, setup_bars)
     ob_time = history[-1].time + M5 + 5 * 3 * M5  # setup candle index 5
     ob = next(o for o in engine.obs if o.formed_time == ob_time)
@@ -106,9 +107,10 @@ def test_bearish_setup_emits_signal():
     assert signal.take_profit == latest_low.price
 
 
-def test_penetration_below_half_blocks_signal():
+def test_penetration_below_half_blocks_rejection_signal():
     # OB high 102.5, low 99 -> height 3.5; low 101.4 is only ~31% penetration.
-    _, ob, signals = _bullish(_settings(), rejection_low=101.4)
+    # No engulfing candle follows, so the rejection path is the only one left.
+    _, ob, signals = _bullish(_settings(), rejection_low=101.4, engulf=False)
     assert _signal_for(signals, ob) is None
     assert ob.state is not OBState.CONFIRMED
 
@@ -118,16 +120,21 @@ def test_penetration_above_half_is_accepted():
     assert _signal_for(signals, ob) is not None
 
 
-def test_bearish_penetration_below_half_blocks_signal():
+def test_bearish_penetration_below_half_blocks_rejection_signal():
     # OB 97.5..101 -> height 3.5; high 99.0 is only ~43% penetration.
-    _, ob, signals = _bearish(_settings(), rejection_high=99.0)
+    _, ob, signals = _bearish(_settings(), rejection_high=99.0, engulf=False)
     assert _signal_for(signals, ob) is None
 
 
 def test_bearish_m15_close_above_zone_invalidates():
     engine, ob, t = _prepare(bearish_m15_setup(), _settings())
     feed(engine, m5([candle(100.8, 102.0, 100.3, 101.8)], 3, start_time=t))
-    assert ob.state is OBState.INVALIDATED
+    # A constituent M5 bar touched the zone first, so mitigation is the final
+    # status and the completed M15 close is recorded as the separate
+    # invalidation event.
+    assert ob.structurally_invalidated is True
+    assert ob.invalidated_reason == "close_above_order_block"
+    assert ob.state is OBState.MITIGATED
     signals = feed(engine, [
         Bar(time=t + 3 * M5, open=98.2, high=99.8, low=97.8, close=98.0),
         Bar(time=t + 4 * M5, open=98.4, high=98.5, low=97.4, close=97.6),
@@ -135,21 +142,35 @@ def test_bearish_m15_close_above_zone_invalidates():
     assert _signal_for(signals, ob) is None
 
 
-def test_rejection_without_engulfing():
+def test_rejection_alone_emits_signal_immediately():
+    # No engulfing candle is required: the closed rejection is enough.
     _, ob, signals = _bullish(_settings(), engulf=False)
-    assert _signal_for(signals, ob) is None
-    assert ob.state is OBState.REJECTION
+    signal = _signal_for(signals, ob)
+    assert signal is not None
+    assert signal.entry_path == "rejection"
+    assert signal.rejection_index == signal.engulf_index
+    assert ob.state is OBState.CONFIRMED
 
 
 def test_engulfing_without_qualifying_rejection():
+    # The rejection fails its penetration rule, but the engulfing alternative
+    # is independent and still fires.
     _, ob, signals = _bullish(_settings(), rejection_low=101.4, engulf=True)
-    assert _signal_for(signals, ob) is None
+    signal = _signal_for(signals, ob)
+    assert signal is not None
+    assert signal.entry_path == "engulfing"
+    assert signal.rejection_bar is None
+    assert signal.rejection_index is None
 
 
 def test_m15_close_invalidates_ob_and_blocks_signal():
     engine, ob, t = _prepare(bullish_m15_setup(), _settings())
     feed(engine, m5([candle(102.2, 102.5, 97.5, 98.0)], 3, start_time=t))
-    assert ob.state is OBState.INVALIDATED
+    # As above: constituent M5 bars touched first (mitigation), then the
+    # completed M15 close below the zone records structural invalidation.
+    assert ob.structurally_invalidated is True
+    assert ob.invalidated_reason == "close_below_order_block"
+    assert ob.state is OBState.MITIGATED
     signals = feed(engine, [
         Bar(time=t + 3 * M5, open=102.0, high=102.2, low=100.4, close=101.8),
         Bar(time=t + 4 * M5, open=101.6, high=102.8, low=101.5, close=102.6),

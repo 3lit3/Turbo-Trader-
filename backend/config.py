@@ -16,7 +16,16 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from backend.strategy.timeframes import TimeframeConfig, resolve
+
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+#: Selectable trade-direction filters (stored code -> dashboard label).
+TRADE_DIRECTIONS: dict[str, str] = {
+    "BOTH": "Both (BUY & SELL)",
+    "BULL": "Bullish Only (BUY)",
+    "BEAR": "Bearish Only (SELL)",
+}
 
 
 class Settings(BaseSettings):
@@ -53,16 +62,29 @@ class Settings(BaseSettings):
     max_symbols: int = 30
 
     # -- strategy -----------------------------------------------------------
-    swing_k_h4: int = 2  # legacy, kept for config compatibility
-    swing_k_h1: int = 2
-    swing_k_m15: int = 2
+    # Complete, mutually exclusive timeframe mapping. The entry timeframe is
+    # part of the selection and is never mixed between configurations:
+    #   A = H1 trend  · M15 order blocks · M5 entry   (default)
+    #   B = H4 trend  · H1  order blocks · M15 entry
+    timeframe_config: Literal["A", "B"] = "A"
+    # Which trade directions may produce proposals. Analysis still tracks both
+    # sides; the filter is applied before a proposal is generated.
+    #   BULL = BUY only, BEAR = SELL only, BOTH = BUY & SELL (default)
+    trade_direction: Literal["BULL", "BEAR", "BOTH"] = "BOTH"
+    swing_k_h4: int = 2  # trend swing confirmation when the trend TF is H4
+    swing_k_h1: int = 2  # trend TF H1 (config A) / order-block TF H1 (config B)
+    swing_k_m15: int = 2  # order-block TF M15 (config A)
     break_buffer_atr: float = 0.10
-    bias_max_age_h4_bars: int = 0  # now counts 1H bars; 0 = disabled
+    # Counted in trend-timeframe bars; 0 = disabled.
+    bias_max_age_h4_bars: int = 0
     disp_body_atr: float = 0.80
     disp_leg_atr: float = 1.50
     ob_lookback_bars: int = 5
     ob_zone_mode: Literal["range", "body"] = "range"
-    ob_max_age_bars: int = 50
+    # Optional breaker-block reversal: a failed OB (completed OB-timeframe
+    # close beyond its boundary) forms an opposite-direction breaker OB from
+    # the same zone, traded with the normal entry logic.
+    breaker_blocks_enabled: bool = False
     reject_wick_ratio: float = 0.50
     reject_close_location: float = 0.50
     reject_max_body_ratio: float = 0.50
@@ -70,7 +92,6 @@ class Settings(BaseSettings):
     reject_min_penetration: float = 0.50
     require_rejection_body: bool = True
     require_with_trend: bool = True
-    max_confirm_bars: int = 2
     engulf_close_beyond_high: bool = False
     atr_period: int = 14
     atr_sl_mult: float = 0.25
@@ -102,6 +123,12 @@ class Settings(BaseSettings):
     vol_low_threshold: float = 0.7
     vol_high_threshold: float = 1.5
     allowed_volatility: list[str] = Field(default_factory=lambda: ["normal", "elevated"])
+    # Minimum completed-trade sample before a recommendation is more than
+    # "insufficient data".
+    min_sample_trades: int = 20
+    # Backtest assumptions only; live execution uses the broker's real costs.
+    commission_per_lot: float = 0.0
+    slippage_points: float = 0.0
     session_enabled: bool = False
     session_start_utc: int = 0   # hour
     session_end_utc: int = 24    # hour
@@ -119,7 +146,10 @@ class Settings(BaseSettings):
     # an accelerated simulator moves price past the drift tolerance before a
     # human can click Approve, making the demo flow impossible.
     sim_pause_on_pending: bool = True
-    monitored_symbols: list[str] = Field(default_factory=list)  # empty = all discovered
+    monitored_symbols: list[str] = Field(default_factory=list)  # see symbols_configured
+    # False = nothing configured yet, monitor every discovered instrument.
+    # True  = honour monitored_symbols exactly (an empty list means none).
+    symbols_configured: bool = False
 
     # -- dashboard ----------------------------------------------------------
     dashboard_username: str = "trader"
@@ -143,6 +173,22 @@ class Settings(BaseSettings):
     def _valid_regex(cls, v: str) -> str:
         re.compile(v)
         return v
+
+    @field_validator("timeframe_config", mode="before")
+    @classmethod
+    def _upper_timeframe_config(cls, v: object) -> object:
+        return v.strip().upper() if isinstance(v, str) else v
+
+    @field_validator("trade_direction", mode="before")
+    @classmethod
+    def _upper_trade_direction(cls, v: object) -> object:
+        if not isinstance(v, str):
+            return v
+        value = v.strip().upper()
+        # Accept the dashboard's natural wording as well as the stored codes.
+        aliases = {"BUY": "BULL", "BULLISH": "BULL", "SELL": "BEAR",
+                   "BEARISH": "BEAR", "BUY & SELL": "BOTH", "BUY AND SELL": "BOTH"}
+        return aliases.get(value, value)
 
     @field_validator("allowed_volatility")
     @classmethod
@@ -177,6 +223,10 @@ class Settings(BaseSettings):
             raise ValueError("reject_min_penetration must be in [0, 1]")
         if self.swing_k_m15 < 1:
             raise ValueError("swing_k_m15 must be >= 1")
+        if self.swing_k_h1 < 1:
+            raise ValueError("swing_k_h1 must be >= 1")
+        if self.swing_k_h4 < 1:
+            raise ValueError("swing_k_h4 must be >= 1")
         return self
 
     # -- derived ------------------------------------------------------------
@@ -193,8 +243,14 @@ class Settings(BaseSettings):
     def is_live(self) -> bool:
         return self.trading_mode == "live" and self.live_trading_enabled
 
+    def timeframes(self) -> TimeframeConfig:
+        """Resolved trend / order-block / entry timeframe mapping."""
+        return resolve(self.timeframe_config)
+
     def strategy_params(self) -> "StrategyParams":
         return StrategyParams(
+            timeframe_config=self.timeframe_config,
+            trade_direction=self.trade_direction,
             swing_k_h4=self.swing_k_h4,
             swing_k_h1=self.swing_k_h1,
             swing_k_m15=self.swing_k_m15,
@@ -204,13 +260,12 @@ class Settings(BaseSettings):
             disp_leg_atr=self.disp_leg_atr,
             ob_lookback_bars=self.ob_lookback_bars,
             ob_zone_mode=self.ob_zone_mode,
-            ob_max_age_bars=self.ob_max_age_bars,
+            breaker_blocks_enabled=self.breaker_blocks_enabled,
             reject_wick_ratio=self.reject_wick_ratio,
             reject_close_location=self.reject_close_location,
             reject_max_body_ratio=self.reject_max_body_ratio,
             reject_min_penetration=self.reject_min_penetration,
             require_rejection_body=self.require_rejection_body,
-            max_confirm_bars=self.max_confirm_bars,
             engulf_close_beyond_high=self.engulf_close_beyond_high,
             atr_period=self.atr_period,
             atr_sl_mult=self.atr_sl_mult,
@@ -257,13 +312,11 @@ class StrategyParams:
     disp_leg_atr: float
     ob_lookback_bars: int
     ob_zone_mode: str
-    ob_max_age_bars: int
     reject_wick_ratio: float
     reject_close_location: float
     reject_max_body_ratio: float
     reject_min_penetration: float
     require_rejection_body: bool
-    max_confirm_bars: int
     engulf_close_beyond_high: bool
     atr_period: int
     atr_sl_mult: float
@@ -279,6 +332,10 @@ class StrategyParams:
     vol_high_threshold: float
     allowed_volatility: tuple[str, ...]
     require_with_trend: bool
+    # Default keeps direct StrategyParams(...) construction in tests working.
+    timeframe_config: str = "A"
+    trade_direction: str = "BOTH"
+    breaker_blocks_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -297,6 +354,9 @@ class RiskParams:
 #: Fields a dashboard user may change at runtime.
 TUNABLE_FIELDS: tuple[str, ...] = (
     "kill_switch",
+    "timeframe_config",
+    "trade_direction",
+    "breaker_blocks_enabled",
     "risk_per_trade_pct",
     "max_aggregate_risk_pct",
     "max_concurrent_trades",
@@ -307,6 +367,8 @@ TUNABLE_FIELDS: tuple[str, ...] = (
     "atr_sl_buffer_enabled",
     "reject_min_penetration",
     "swing_k_m15",
+    "swing_k_h1",
+    "swing_k_h4",
     "min_rr",
     "max_spread_pct",
     "max_spread_points",
@@ -315,16 +377,16 @@ TUNABLE_FIELDS: tuple[str, ...] = (
     "allowed_volatility",
     "max_sl_atr",
     "min_sl_atr",
-    "ob_max_age_bars",
     "signal_ttl_minutes",
     "monitored_symbols",
+    "symbols_configured",
+    "min_sample_trades",
     "session_enabled",
     "session_start_utc",
     "session_end_utc",
     "max_price_drift_atr",
     "disp_body_atr",
     "disp_leg_atr",
-    "max_confirm_bars",
     "require_with_trend",
     "sim_bar_seconds",
     "sim_pause_on_pending",

@@ -80,6 +80,5 @@ class OBDetection:
             formed_time=bar.time,
             bos_index=bos_index,
             bos_price=bars[bos_index].close,
-            expiry_index=bos_index + params.ob_max_age_bars,
             meta={"bos_time": bos_time},
         )

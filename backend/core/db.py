@@ -237,6 +237,12 @@ class Database:
     def find_by_ticket(self, ticket: int) -> dict[str, Any] | None:
         return self._decode(self._fetchone("SELECT * FROM signals WHERE ticket=?", (ticket,)))
 
+    def find_by_dedupe(self, dedupe_key: str | None) -> dict[str, Any] | None:
+        if not dedupe_key:
+            return None
+        return self._decode(
+            self._fetchone("SELECT * FROM signals WHERE dedupe_key=?", (dedupe_key,)))
+
     def claim_for_execution(self, signal_id: str, actor: str) -> dict[str, Any] | None:
         """Atomically move PROPOSED -> EXECUTING. Returns the decoded row or None."""
         now = iso(now_utc())
@@ -287,6 +293,19 @@ class Database:
                    ticket=?, error=?, payload=?, updated_at=? WHERE id=?""",
                 (entry, sl, tp, volume, risk_money, rr, ticket, error,
                  json.dumps(payload, default=str), iso(now_utc()), signal_id),
+            )
+
+    def merge_payload(self, signal_id: str, updates: dict[str, Any]) -> None:
+        """Merge runtime metadata into a signal's stored payload."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT payload FROM signals WHERE id=?", (signal_id,)).fetchone()
+            if row is None:
+                return
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+            payload.update(updates)
+            conn.execute(
+                "UPDATE signals SET payload=?, updated_at=? WHERE id=?",
+                (json.dumps(payload, default=str), iso(now_utc()), signal_id),
             )
 
     def mark_open(self, signal_id: str, *, entry: float, sl: float, tp: float, volume: float,

@@ -29,6 +29,10 @@ class TelegramNotifier:
         self._poll_task: asyncio.Task | None = None
         self._daily_task: asyncio.Task | None = None
         self._offset = 0
+        # Bounded retry for outgoing notifications (never blocks execution).
+        self._retry_attempts = 3
+        self._retry_delay = 0.5
+        self._send_timeout = 15.0
 
     # ------------------------------------------------------------------
     async def start(self, service: Any) -> None:
@@ -72,6 +76,35 @@ class TelegramNotifier:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "description": str(exc)}
 
+    async def _deliver(self, method: str, payload: dict[str, Any],
+                       attempts: int | None = None) -> dict[str, Any]:
+        """Best-effort delivery with bounded exponential backoff.
+
+        Never raises: a Telegram outage must not abort trade execution.
+        """
+        attempts = attempts or self._retry_attempts
+        delay = self._retry_delay
+        last: dict[str, Any] = {"ok": False, "description": "not attempted"}
+        for attempt in range(1, attempts + 1):
+            try:
+                result = await asyncio.wait_for(
+                    self._api(method, payload), timeout=self._send_timeout)
+            except asyncio.TimeoutError:
+                result = {"ok": False, "description": "timed out"}
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "description": str(exc)}
+            if result.get("ok"):
+                return result
+            last = result
+            if attempt < attempts:
+                log.warning("Telegram %s attempt %d/%d failed: %s",
+                            method, attempt, attempts, result.get("description"))
+                await asyncio.sleep(delay)
+                delay *= 2
+        log.error("Telegram %s failed after %d attempts: %s",
+                  method, attempts, last.get("description"))
+        return last
+
     async def _send(self, text: str, markup: dict | None = None) -> None:
         if not self.token or not self.allowed:
             return
@@ -83,9 +116,7 @@ class TelegramNotifier:
             }
             if markup:
                 payload["reply_markup"] = markup
-            result = await self._api("sendMessage", payload)
-            if not result.get("ok"):
-                log.warning("Telegram send failed to %s: %s", chat_id, result.get("description"))
+            await self._deliver("sendMessage", payload)
 
     async def send_message(self, text: str) -> None:
         await self._send(text)

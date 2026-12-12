@@ -37,6 +37,11 @@ class KillSwitchRequest(BaseModel):
     enabled: bool
 
 
+class AutoTradingRequest(BaseModel):
+    enabled: bool
+    reason: str | None = None
+
+
 class InstrumentSelectionRequest(BaseModel):
     symbols: list[str] = []
     configured: bool = True
@@ -174,6 +179,16 @@ def create_app(service: TradingService) -> FastAPI:
         service.store.update({"kill_switch": payload.enabled}, actor=who)
         service.db.audit("kill_switch", actor=who, detail={"enabled": payload.enabled})
         return {"ok": True, "kill_switch": payload.enabled}
+
+    @app.get("/api/auto-trading")
+    def get_auto_trading(request: Request) -> dict[str, Any]:
+        _check_auth(request, service)
+        return {"enabled": service.auto_trading}
+
+    @app.post("/api/auto-trading")
+    def set_auto_trading(payload: AutoTradingRequest, request: Request) -> dict[str, Any]:
+        who = _check_auth(request, service)
+        return service.set_auto_trading(payload.enabled, actor=who, reason=payload.reason)
 
     @app.get("/api/symbols")
     def symbols(request: Request) -> dict[str, Any]:

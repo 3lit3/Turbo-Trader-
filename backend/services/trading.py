@@ -34,9 +34,52 @@ from backend.strategy.engine import SymbolEngine
 
 log = logging.getLogger(__name__)
 
+#: MT5 TRADE_RETCODE_DONE_PARTIAL — the broker filled only part of the request.
+MT5_DONE_PARTIAL = 10010
+#: Upper bound on waiting for the pre-execution auto notification.
+AUTO_NOTICE_TIMEOUT = 5.0
+
 
 def ts_iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _fmt_price(value: Any) -> str:
+    try:
+        return f"{float(value):.5f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_money(value: Any) -> str:
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_number(value: Any) -> str:
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _direction_label(value: Any) -> str:
+    code = str(value or "").upper()
+    if code in ("BULL", "BUY"):
+        return "BUY (BULL)"
+    if code in ("BEAR", "SELL"):
+        return "SELL (BEAR)"
+    return code or "—"
+
+
+def _confirmation_label(value: Any) -> str:
+    code = str(value or "").strip().lower()
+    return {
+        "rejection": "rejection candle",
+        "engulfing": "engulfing fallback",
+    }.get(code, code or "—")
 
 
 class TradingService:
@@ -62,12 +105,54 @@ class TradingService:
         self._tasks: list[asyncio.Task] = []
         self._scan_lock = asyncio.Lock()
         self._background_running = False
+        # Auto trading is deliberately runtime-only: it is never persisted, so
+        # an application/backend restart always comes back in manual mode.
+        self._auto_trading = False
+        # Serialises "check limits + place order" across every execution path so
+        # concurrent signals can never race the aggregate-risk / concurrent caps.
+        self._exec_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------
+    # Auto trading mode (runtime-only, never persisted)
+    # ------------------------------------------------------------------
+    @property
+    def auto_trading(self) -> bool:
+        return self._auto_trading
+
+    def set_auto_trading(self, enabled: bool, actor: str = "dashboard",
+                         reason: str | None = None) -> dict[str, Any]:
+        """Toggle automatic execution.
+
+        The flag deliberately lives in memory only. The dashboard must ask the
+        backend for the authoritative state after any restart, which is always
+        OFF until a user explicitly enables it again.
+        """
+        enabled = bool(enabled)
+        previous = self._auto_trading
+        self._auto_trading = enabled
+        if previous != enabled:
+            self.db.audit("auto_trading_changed", actor=actor, detail={
+                "from": "ON" if previous else "OFF",
+                "to": "ON" if enabled else "OFF",
+                "reason": reason or "",
+                "changed_at": iso(now_utc()),
+            })
+        log.info("Auto trading %s (actor=%s)", "ENABLED" if enabled else "DISABLED", actor)
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "previous": previous,
+            "message": ("automatic execution enabled" if enabled
+                        else "manual approval mode enabled"),
+        }
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     async def start(self) -> None:
         self._started_at = time.time()
+        # Safety: every start (including a backend restart) begins in manual mode.
+        self._auto_trading = False
         if not self.broker.connect():
             self._last_error = "broker connection failed"
             log.error("Broker connection failed; scanner will retry")
@@ -91,6 +176,7 @@ class TradingService:
             "timeframes": self.store.settings.timeframes().as_dict(),
             "trade_direction": self.store.settings.trade_direction,
             "breaker_blocks_enabled": self.store.settings.breaker_blocks_enabled,
+            "auto_trading": self._auto_trading,
         })
         log.info("Trading service started (%s, %d symbols)", self.broker.name, len(self._symbols))
 
@@ -311,14 +397,17 @@ class TradingService:
         settings = self.store.settings
         spec = self._specs.get(raw.symbol)
         if spec is None:
+            await self._notify_rejection(raw, "instrument metadata unavailable")
             return
         try:
             account = self.broker.account()
             quote = self.broker.tick(raw.symbol)
         except Exception as exc:  # noqa: BLE001
             log.warning("signal dropped, broker error: %s", exc)
+            await self._notify_rejection(raw, f"market data unavailable: {exc}")
             return
         if quote is None:
+            await self._notify_rejection(raw, "market data unavailable: no quote")
             return
 
         direction = raw.direction
@@ -327,6 +416,8 @@ class TradingService:
         if rr < settings.min_rr:
             self.db.audit("signal_skipped", detail={
                 "symbol": raw.symbol, "reason": "rr_below_min", "rr": round(rr, 2)})
+            await self._notify_rejection(
+                raw, f"R:R {rr:.2f} is below the {settings.min_rr:.2f} minimum", rr)
             return
         reason = validate_levels(
             direction=direction, entry=entry, stop=raw.stop_loss, target=raw.take_profit,
@@ -336,6 +427,7 @@ class TradingService:
         if reason:
             self.db.audit("signal_skipped", detail={
                 "symbol": raw.symbol, "reason": reason, "rr": round(rr, 2)})
+            await self._notify_rejection(raw, reason, rr)
             return
 
         sized = size_position(
@@ -347,6 +439,7 @@ class TradingService:
         if not sized.ok:
             self.db.audit("signal_skipped", detail={
                 "symbol": raw.symbol, "reason": f"sizing: {sized.reason}"})
+            await self._notify_rejection(raw, f"position sizing failed: {sized.reason}", rr)
             return
 
         now = now_utc()
@@ -410,6 +503,11 @@ class TradingService:
         payload["equity"] = round(account.equity, 2)
         payload["risk_budget"] = round(
             max_risk_money(account.equity, settings.max_aggregate_risk_pct), 2)
+        # Snapshot the mode that is active while this signal is processed. The
+        # choice is made once and does not follow later toggle changes.
+        auto_mode = self._auto_trading
+        payload["auto_trading"] = auto_mode
+        payload["execution_mode"] = "AUTO" if auto_mode else "MANUAL"
 
         ok, why = self.db.create_proposal(
             payload,
@@ -422,6 +520,12 @@ class TradingService:
             self.db.audit("signal_rejected_risk", detail={
                 "symbol": raw.symbol, "direction": direction.value, "reason": why})
             log.info("Proposal rejected for %s: %s", raw.symbol, why)
+            # A duplicate is the expected de-dup path, not a new rejection; do
+            # not emit a second notification for the same order block.
+            duplicate = ("duplicate" in why.lower()
+                         or self.db.find_by_dedupe(payload.get("dedupe_key")) is not None)
+            if not duplicate:
+                await self._notify_rejection(raw, why, rr)
             return
 
         self.db.audit("signal_created", signal_id=proposal.id, detail={
@@ -432,7 +536,28 @@ class TradingService:
         log.info("PROPOSAL %s %s %s entry=%.5f sl=%.5f tp=%.5f vol=%s",
                  raw.symbol, direction.value, proposal.id[:8], entry,
                  raw.stop_loss, raw.take_profit, sized.volume)
-        await self._notify_proposal(payload)
+        if auto_mode:
+            # Notify first (no approval buttons), then execute and report the
+            # actual MT5 outcome in a second message. The wait is bounded so a
+            # slow/unreachable Telegram can never hold up execution for long.
+            try:
+                await asyncio.wait_for(self._notify_auto_started(payload),
+                                       timeout=AUTO_NOTICE_TIMEOUT)
+            except asyncio.TimeoutError:
+                log.warning("auto opportunity notification timed out; executing anyway")
+            result = await self._auto_execute(proposal.id, payload)
+            if result.get("deferred"):
+                # The mode was switched OFF before the guard acquired; keep the
+                # new signal as a normal manual approval request.
+                await self._notify_message(
+                    "⚠️ AUTO TRADE — SKIPPED\n"
+                    "Auto trading was switched OFF before execution; "
+                    "this signal now requires manual approval.")
+                await self._notify_proposal(payload)
+            else:
+                await self._notify_execution(payload, result)
+        else:
+            await self._notify_proposal(payload)
 
     # ------------------------------------------------------------------
     # Approval
@@ -455,11 +580,75 @@ class TradingService:
             return {"ok": False, "message": f"execution error: {exc}"}
         return result
 
+    async def _auto_execute(self, signal_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute a freshly created proposal without waiting for approval.
+
+        Runs the exact same validation/execution path as a manual approval.
+        The execution lock plus the atomic PROPOSED -> EXECUTING claim make
+        duplicate or racing executions impossible.
+        """
+        actor = "auto"
+        async with self._exec_lock:
+            if not self._auto_trading:
+                # OFF takes effect immediately, even for a signal that was
+                # already being processed when the user flipped the switch.
+                self.db.merge_payload(signal_id, {
+                    "execution_mode": "MANUAL",
+                    "auto_trading": False,
+                    "auto_skip_reason": "auto trading disabled before execution",
+                })
+                self.db.audit("auto_execution_skipped", signal_id=signal_id,
+                              actor=actor, detail={"reason": "mode switched off"})
+                return {"ok": False, "deferred": True,
+                        "message": "auto trading was disabled before execution"}
+
+            row = self.db.claim_for_execution(signal_id, actor)
+            if row is None:
+                existing = self.db.get(signal_id)
+                message = ("signal not found" if existing is None
+                           else f"signal is {existing['status']}")
+                self.db.audit("auto_execution_skipped", signal_id=signal_id,
+                              actor=actor, detail={"reason": message})
+                return {"ok": False, "status": "REJECTED", "message": message}
+
+            settings = self.store.settings
+            if settings.kill_switch:
+                self._fail(signal_id, "REJECTED", "kill switch is enabled", actor)
+                return {"ok": False, "status": "REJECTED",
+                        "message": "kill switch is enabled"}
+
+            try:
+                result = await self._execute_locked(row, settings, actor)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("automatic execution failed")
+                self._fail(signal_id, "FAILED", f"execution error: {exc}", actor)
+                result = {"ok": False, "status": "FAILED",
+                          "message": f"execution error: {exc}"}
+        self.db.audit("auto_execution_finished", signal_id=signal_id, actor=actor, detail={
+            "ok": bool(result.get("ok")),
+            "status": result.get("status"),
+            "message": result.get("message"),
+            "ticket": result.get("ticket"),
+            "volume": result.get("volume"),
+            "retcode": result.get("retcode"),
+        })
+        return result
+
     async def _execute_claimed(self, row: dict[str, Any], settings: Settings,
                                actor: str) -> dict[str, Any]:
+        # Every execution path (manual or automatic) passes through this lock so
+        # exposure checks and order placement are one atomic critical section.
+        async with self._exec_lock:
+            return await self._execute_locked(row, settings, actor)
+
+    async def _execute_locked(self, row: dict[str, Any], settings: Settings,
+                              actor: str) -> dict[str, Any]:
         signal_id = row["id"]
         payload = row.get("payload") or {}
         now = now_utc()
+
+        def rejected(message: str) -> dict[str, Any]:
+            return {"ok": False, "status": "REJECTED", "message": message}
 
         try:
             expiry = datetime.fromisoformat(row["expires_at"])
@@ -467,7 +656,7 @@ class TradingService:
             expiry = now
         if now > expiry:
             self._fail(signal_id, "EXPIRED", "signal expired before approval", actor)
-            return {"ok": False, "message": "signal expired"}
+            return rejected("signal expired before execution")
 
         symbol = row["symbol"]
         direction = Direction(row["direction"])
@@ -476,13 +665,13 @@ class TradingService:
         account = self.broker.account()
         if spec is None or quote is None:
             self._fail(signal_id, "STALE", "symbol metadata or quote unavailable", actor)
-            return {"ok": False, "message": "market data unavailable"}
+            return rejected("market data unavailable")
 
         if settings.require_with_trend:
             engine = self._engines.get(symbol)
             if engine is not None and engine.state()["bias"] != direction.value:
                 self._fail(signal_id, "STALE", "1H trend bias changed", actor)
-                return {"ok": False, "message": "trend bias changed"}
+                return rejected("trend bias changed")
 
         entry = quote.ask if direction is Direction.BULL else quote.bid
         atr = float(payload.get("atr") or 0.0)
@@ -497,7 +686,7 @@ class TradingService:
         )
         if invalid:
             self._fail(signal_id, "STALE", invalid, actor)
-            return {"ok": False, "message": "confirmation invalidated; fresh signal required"}
+            return rejected("confirmation invalidated; fresh signal required")
 
         drift = drift_reason(float(row["entry"]), entry, atr, settings.max_price_drift_atr)
         if drift:
@@ -508,7 +697,7 @@ class TradingService:
                 "reference_entry": float(row["entry"]),
                 "current_entry": entry,
             })
-            return {"ok": False, "message": "price moved; fresh signal required"}
+            return rejected("price moved; fresh signal required")
 
         reason = validate_levels(
             direction=direction, entry=entry, stop=float(row["sl"]), target=float(row["tp"]),
@@ -518,7 +707,7 @@ class TradingService:
         if reason:
             status = "STALE" if "spread" not in reason else "REJECTED"
             self._fail(signal_id, status, reason, actor)
-            return {"ok": False, "message": reason}
+            return rejected(reason)
 
         rr = rr_ratio(direction, entry, float(row["sl"]), float(row["tp"]))
         sized = size_position(
@@ -529,7 +718,7 @@ class TradingService:
         )
         if not sized.ok:
             self._fail(signal_id, "STALE", f"sizing: {sized.reason}", actor)
-            return {"ok": False, "message": sized.reason}
+            return rejected(f"position sizing failed: {sized.reason}")
 
         current_risk = self.db.aggregate_risk(exclude_id=signal_id)
         ok, why = capacity_available(
@@ -540,27 +729,37 @@ class TradingService:
         )
         if not ok:
             self._fail(signal_id, "STALE", why, actor)
-            return {"ok": False, "message": why}
+            return rejected(why)
         if self.db.count_concurrent(exclude_id=signal_id) >= settings.max_concurrent_trades:
             self._fail(signal_id, "STALE", "concurrent trade limit reached", actor)
-            return {"ok": False, "message": "concurrent trade limit reached"}
+            return rejected("concurrent trade limit reached")
         if self.db.count_active_symbol(symbol, exclude_id=signal_id) >= settings.max_trades_per_symbol:
             self._fail(signal_id, "STALE", "per-symbol limit reached", actor)
-            return {"ok": False, "message": "per-symbol limit reached"}
+            return rejected("per-symbol limit reached")
 
         if settings.trading_mode == "live" and not settings.live_trading_enabled:
             self._fail(signal_id, "REJECTED", "live trading is disabled", actor)
-            return {"ok": False, "message": "live trading disabled"}
+            return rejected("live trading is disabled")
 
         order = self.broker.place_market(
             signal_id=signal_id, symbol=symbol, direction=direction,
             volume=sized.volume, stop_loss=float(row["sl"]), take_profit=float(row["tp"]),
         )
         if not order.ok:
-            self._fail(signal_id, "FAILED", order.message or "order rejected", actor)
-            return {"ok": False, "message": order.message}
+            message = order.message or "order rejected"
+            self._fail(signal_id, "FAILED", message, actor)
+            return {
+                "ok": False,
+                "status": "REJECTED" if order.retcode is not None else "FAILED",
+                "message": message,
+                "retcode": order.retcode,
+            }
 
         fill = order.price or entry
+        filled_volume = float(getattr(order, "volume", 0.0) or sized.volume)
+        partial = (order.retcode == MT5_DONE_PARTIAL
+                   or filled_volume + 1e-9 < sized.volume)
+        fill_status = "PARTIALLY FILLED" if partial else "SUCCESSFUL"
         self.db.mark_open(
             signal_id, entry=fill, sl=float(row["sl"]), tp=float(row["tp"]),
             volume=sized.volume, risk_money=sized.risk_money, rr=round(rr, 2),
@@ -568,20 +767,27 @@ class TradingService:
         )
         self.db.audit("trade_opened", signal_id=signal_id, actor=actor, detail={
             "symbol": symbol, "direction": direction.value, "entry": fill,
-            "volume": sized.volume, "ticket": order.ticket,
+            "volume": filled_volume, "requested_volume": sized.volume,
+            "ticket": order.ticket, "status": fill_status,
             "risk": round(sized.risk_money, 2), "rr": round(rr, 2),
         })
-        await self._notify_message(
-            f"✅ TRADE OPENED\n{symbol} {direction.value}\n"
-            f"Entry {fill:.5f} | SL {float(row['sl']):.5f} | TP {float(row['tp']):.5f}\n"
-            f"Volume {sized.volume} | Risk {sized.risk_money:.2f} | RR {rr:.2f}"
-        )
+        # Automatic executions send their own combined result notification.
+        if actor != "auto":
+            await self._notify_message(
+                f"✅ TRADE OPENED\n{symbol} {direction.value}\n"
+                f"Entry {fill:.5f} | SL {float(row['sl']):.5f} | TP {float(row['tp']):.5f}\n"
+                f"Volume {filled_volume} | Risk {sized.risk_money:.2f} | RR {rr:.2f}"
+            )
         return {
             "ok": True,
+            "status": fill_status,
             "message": f"executed {direction.value} {symbol} at {fill}",
             "ticket": order.ticket,
             "entry": fill,
-            "volume": sized.volume,
+            "volume": filled_volume,
+            "requested_volume": sized.volume,
+            "risk_money": round(sized.risk_money, 2),
+            "retcode": order.retcode,
         }
 
     def reject(self, signal_id: str, actor: str) -> dict[str, Any]:
@@ -681,6 +887,7 @@ class TradingService:
             "timeframes": settings.timeframes().as_dict(),
             "trade_direction": settings.trade_direction,
             "breaker_blocks_enabled": settings.breaker_blocks_enabled,
+            "auto_trading": self._auto_trading,
             "engine_running": self._background_running,
             "last_scan": self._last_scan,
             "last_error": self._last_error,
@@ -1146,6 +1353,91 @@ class TradingService:
             await self.notifier.send_proposal(proposal)
         except Exception:  # noqa: BLE001
             log.exception("telegram proposal notification failed")
+
+    def _timeframe_label(self, payload: dict[str, Any]) -> str:
+        tf = payload.get("timeframes") or self.store.settings.timeframes().as_dict()
+        arrow = tf.get("arrow") or (
+            f"{tf.get('trend', '?')} → {tf.get('order_block', '?')} → {tf.get('entry', '?')}")
+        return f"Config {tf.get('config', self.store.settings.timeframe_config)} · {arrow}"
+
+    def _confirmation_from(self, source: dict[str, Any]) -> str:
+        confirmation = source.get("confirmation") or {}
+        value = confirmation.get("type") if isinstance(confirmation, dict) else None
+        return _confirmation_label(value or source.get("entry_path"))
+
+    async def _notify_auto_started(self, payload: dict[str, Any]) -> None:
+        """Immediate opportunity notification while automatic execution starts."""
+        text = "\n".join([
+            "🤖 AUTO TRADE — EXECUTION IN PROGRESS",
+            "",
+            f"Instrument: {payload.get('symbol')}",
+            f"Direction: {_direction_label(payload.get('direction'))}",
+            f"Signal entry: {_fmt_price(payload.get('entry'))}",
+            f"Stop loss: {_fmt_price(payload.get('stop_loss'))}",
+            f"Take profit: {_fmt_price(payload.get('take_profit'))}",
+            f"Volume: {_fmt_number(payload.get('volume'))}",
+            (f"Estimated risk: ${_fmt_money(payload.get('risk_money'))} "
+             f"({_fmt_number(payload.get('risk_pct'))}%)"),
+            f"R:R: {_fmt_number(payload.get('rr'))}",
+            f"Timeframes: {self._timeframe_label(payload)}",
+            f"Confirmation: {self._confirmation_from(payload)}",
+            "Status: automatic execution in progress — no approval required",
+            f"ID: {str(payload.get('id') or '')[:8]}",
+        ])
+        await self._notify_message(text)
+
+    async def _notify_execution(self, payload: dict[str, Any], result: dict[str, Any]) -> None:
+        """Automatic-execution result (never shows approval buttons)."""
+        ok = bool(result.get("ok"))
+        status = str(result.get("status") or ("SUCCESSFUL" if ok else "FAILED"))
+        ticket = result.get("ticket")
+        retcode = result.get("retcode")
+        actual = result.get("entry")
+        volume = result.get("volume") if ok else 0.0
+        risk_money = result.get("risk_money") or payload.get("risk_money")
+        emoji = {"SUCCESSFUL": "✅", "PARTIALLY FILLED": "⚠️"}.get(status, "❌")
+        lines = [
+            f"{emoji} AUTO TRADE — {status}",
+            "",
+            f"Instrument: {payload.get('symbol')}",
+            f"Direction: {_direction_label(payload.get('direction'))}",
+            f"Signal entry: {_fmt_price(payload.get('entry'))}",
+            f"Execution price: {_fmt_price(actual) if ok else 'not filled'}",
+            f"Stop loss: {_fmt_price(payload.get('stop_loss'))}",
+            f"Take profit: {_fmt_price(payload.get('take_profit'))}",
+            f"Executed volume: {_fmt_number(volume) if ok else '0.00'}",
+            (f"Estimated risk: ${_fmt_money(risk_money)} "
+             f"({_fmt_number(payload.get('risk_pct'))}%)"),
+            f"Timeframes: {self._timeframe_label(payload)}",
+            f"Confirmation: {self._confirmation_from(payload)}",
+            f"Status: {status}",
+        ]
+        if ticket is not None:
+            lines.append(f"MT5 order: #{ticket}")
+        if retcode is not None:
+            lines.append(f"MT5 retcode: {retcode}")
+        if not ok:
+            lines.append(f"Reason: {result.get('message') or 'validation failed'}")
+        await self._notify_message("\n".join(lines))
+
+    async def _notify_rejection(self, raw: RawSignal, reason: str,
+                                rr: float | None = None) -> None:
+        """Report a detected opportunity that failed risk/validation checks."""
+        lines = [
+            "⚠️ SIGNAL REJECTED",
+            "",
+            f"Instrument: {raw.symbol}",
+            f"Direction: {_direction_label(raw.direction.value)}",
+            f"Reason: {reason}",
+        ]
+        if rr is not None:
+            lines.append(f"R:R: {_fmt_number(rr)}")
+        lines.extend([
+            f"Timeframes: {self._timeframe_label({'timeframes': raw.timeframes})}",
+            f"Confirmation: {_confirmation_label(raw.entry_path)}",
+            f"ID: {raw.ob.id}",
+        ])
+        await self._notify_message("\n".join(lines))
 
     async def _notify_message(self, text: str) -> None:
         try:

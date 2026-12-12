@@ -2,12 +2,15 @@
 
 Deterministic Smart Money Concepts (SMC) trading assistant for **Deriv Volatility
 Indices** on **MetaTrader 5**. The bot scans multi-timeframe structure, proposes
-trades, and waits for **manual approval** on the web dashboard or Telegram. No
+trades, and by default waits for **manual approval** on the web dashboard or
+Telegram. An optional **Auto Trading** mode can execute qualifying signals
+automatically; it is **OFF on every start** and must be explicitly enabled. No
 model, LLM, or randomness participates in the decision path.
 
 > **Demo first.** The default configuration runs a deterministic simulated
 > broker (`BROKER=sim`). Live execution requires an explicit two-key opt-in
-> (`TRADING_MODE=live` **and** `LIVE_TRADING_ENABLED=true`) plus manual approval.
+> (`TRADING_MODE=live` **and** `LIVE_TRADING_ENABLED=true`) plus manual approval
+> (or an explicit Auto Trading opt-in).
 
 ---
 
@@ -41,10 +44,11 @@ model, LLM, or randomness participates in the decision path.
    aggregate risk cap, concurrent-trade cap, per-symbol cap, spread cap.
 5. **Take profit** — the most recent confirmed trend-timeframe swing on the
    correct side of entry, provided it clears the minimum R:R.
-6. **Manual approval** — a proposal is single-use and revalidated (price drift,
+6. **Approval** — by default a proposal is single-use and revalidated (price drift,
    spread, R:R, bias, risk capacity) immediately before the order is sent.
-7. **Audit trail** — every setup, skip, approval, rejection, execution, close and
-   config change is persisted to SQLite.
+   Optionally, **Auto Trading** executes new qualifying signals without approval.
+7. **Audit trail** — every setup, skip, approval, rejection, execution, close,
+   mode change and config change is persisted to SQLite.
 8. **Backtesting** — the same `SymbolEngine` replays history bar-by-bar with
    next-bar fills, spread, and conservative SL-before-TP assumptions.
 
@@ -273,12 +277,48 @@ twice even if both are clicked simultaneously.
 Commands: `/status`, `/pending`, `/kill`, `/resume`. A daily summary is sent at
 00:05 UTC.
 
+### Auto trading (optional, default OFF)
+
+The top bar has an **AUTO TRADING: OFF / ON** toggle. It is backend state, not
+just a visual switch:
+
+- **OFF (default)** — the existing manual workflow is unchanged. Proposals arrive
+  with Approve/Reject and execute only after explicit approval.
+- **ON** — each new qualifying signal is executed through the same validation,
+  sizing and order path **without** waiting for Telegram approval. Telegram
+  receives two messages: an immediate `AUTO TRADE — EXECUTION IN PROGRESS`
+  opportunity notice (no approval buttons) and, once MT5 responds, an
+  `AUTO TRADE — SUCCESSFUL / PARTIALLY FILLED / REJECTED / FAILED` result.
+  Both include the symbol, direction, signal entry, stop-loss, take-profit,
+  volume, estimated risk, timeframe configuration and confirmation type; the
+  result also includes the actual execution price, MT5 order reference and
+  failure reason where applicable.
+- Signals rejected by R:R, spread/level, sizing or risk checks produce a
+  `SIGNAL REJECTED` Telegram message explaining why. Duplicate signals for the
+  same order block do not generate a second notification.
+- Notification delivery is retried with bounded exponential backoff; a Telegram
+  outage is logged and never blocks or duplicates trade execution.
+- Enabling asks for confirmation. Switching OFF takes effect immediately for any
+  signal not yet executed, but never closes or modifies existing positions.
+- The flag is **runtime-only**: an application/backend restart always returns to
+  OFF. Pending manual proposals are never auto-executed by switching ON; each
+  signal follows the mode active while it is processed.
+- Every mode change is audited with previous mode, new mode, timestamp, actor and
+  reason. Every automatic attempt records its validation outcome, MT5 response
+  and final state (`REJECTED`, `STALE`, `FAILED` or `OPEN`).
+
+Concurrent executions are serialised by an execution lock, and the
+`PROPOSED → EXECUTING` claim is atomic, so duplicate or simultaneous signals
+cannot bypass the aggregate-risk, concurrency or per-symbol limits.
+
 ---
 
 ## Safety model
 
-- **Manual approval only** — the bot never opens a trade by itself.
-- **Kill switch** — blocks new executions from dashboard and Telegram instantly.
+- **Manual approval by default** — Auto Trading is OFF on every start and must be
+  explicitly enabled after a confirmation prompt.
+- **Kill switch** — blocks new executions from dashboard and Telegram instantly,
+  including automatic executions.
 - **Two-key live gate** — `TRADING_MODE=live` **and** `LIVE_TRADING_ENABLED=true`.
 - **Revalidation before execution** — expiry, trend bias, price drift, spread,
   stops level, R:R, position sizing, aggregate risk, concurrency and per-symbol
@@ -327,6 +367,10 @@ PROPOSED ──approve──▶ EXECUTING ──order ok──▶ OPEN ──SL/
     ├── reject ────────────────────────────────────────────▶ REJECTED
     └── TTL elapsed ───────────────────────────────────────▶ EXPIRED
 ```
+
+With Auto Trading ON the `PROPOSED ──▶ EXECUTING` edge is taken immediately by
+the service (actor `auto`) instead of a user action; every downstream guard and
+transition is identical.
 
 ---
 

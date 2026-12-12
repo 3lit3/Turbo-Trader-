@@ -16,12 +16,15 @@ from backend.core.models import (
 
 class OrderResult:
     def __init__(self, ok: bool, ticket: int | None = None, price: float = 0.0,
-                 message: str = "", retcode: int | None = None) -> None:
+                 message: str = "", retcode: int | None = None,
+                 volume: float = 0.0) -> None:
         self.ok = ok
         self.ticket = ticket
         self.price = price
         self.message = message
         self.retcode = retcode
+        # Actual filled volume reported by the broker (0.0 = unknown).
+        self.volume = volume
 
     def __repr__(self) -> str:
         return f"OrderResult(ok={self.ok}, ticket={self.ticket}, price={self.price}, msg={self.message!r})"

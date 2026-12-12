@@ -42,6 +42,7 @@ const state = {
   refreshing: false,
   backtest: null,
   kill: false,
+  auto: false,
   lastSignalRefresh: 0,
 };
 
@@ -190,6 +191,17 @@ function applyDirection(code) {
   badge.className = `badge ${code === "BOTH" ? "badge-muted" : "badge-warn"}`;
 }
 
+function applyAutoTrading(enabled) {
+  state.auto = !!enabled;
+  const btn = $("#autoBtn");
+  if (!btn) return;
+  btn.textContent = state.auto ? "AUTO TRADING: ON" : "AUTO TRADING: OFF";
+  btn.className = `btn ${state.auto ? "btn-danger" : "btn-ghost"}`;
+  btn.title = state.auto
+    ? "Automatic execution is ON: qualifying signals execute immediately without Telegram approval"
+    : "Manual approval mode: every new signal waits for Telegram approval";
+}
+
 /* ------------------------------------------------------------------ */
 /* tabs                                                               */
 /* ------------------------------------------------------------------ */
@@ -234,6 +246,7 @@ async function loadOverview() {
   const data = await api("/api/overview");
   state.overview = data;
   state.kill = !!data.kill_switch;
+  applyAutoTrading(data.auto_trading);
   applyTimeframes(data.timeframes);
   applyDirection(data.trade_direction);
 
@@ -283,6 +296,8 @@ async function loadOverview() {
     ["Broker", data.broker], ["Mode", data.mode], ["Live execution", data.live_enabled ? "ENABLED" : "disabled"],
     ["AutoTrading", data.trade_allowed == null ? "—"
       : data.trade_allowed ? "allowed" : "DISABLED in MT5 terminal"],
+    ["Auto trading mode", data.auto_trading
+      ? "ON — execute without approval" : "OFF — manual approval"],
     ["Kill switch", data.kill_switch ? "ON" : "off"], ["Instruments", data.instruments],
     ["Simulation", data.simulated
       ? `${data.sim_speed}× clock · ${data.sim_paused ? "paused for approval" : "running"}`
@@ -347,6 +362,7 @@ function renderSignalCard(row) {
             ${esc(p.bias || "—")} ${esc(trendTf)} bias · ${esc(p.tp_source || "—")} target ·
             ${esc(obTf)} OB ${price(ob.low)} – ${price(ob.high)} · created ${time(row.created_at)}
             ${tf.config ? ` · config ${esc(tf.config)} (${esc(trendTf)}→${esc(obTf)})${p.trade_direction ? ` · dir ${esc(p.trade_direction)}` : ""}${p.breaker_blocks_enabled ? " · breaker ON" : ""}` : ""}
+            ${p.execution_mode ? ` · ${p.execution_mode === "AUTO" ? "AUTO-EXEC" : "manual approval"}` : ""}
           </div>
         </div>
         <div class="signal-meta">${expiry}${row.ticket ? ` · ticket ${esc(row.ticket)}` : ""}${row.pnl != null ? ` · P/L ${row.pnl >= 0 ? "+" : ""}${money(row.pnl)}` : ""}</div>
@@ -1027,8 +1043,30 @@ $("#saveSettings").addEventListener("click", async () => {
   }
 });
 $("#resetSettings").addEventListener("click", () => loadSettings().catch((e) => toast(e.message, "err")));
-$("#killBtn").addEventListener("click", async () => {
-  const enable = !state.kill;
+$("#autoBtn").addEventListener("click", async () => {
+  const enable = !state.auto;
+  if (enable && !confirm(
+    "Enable AUTO TRADING?\n\nQualifying trades will be executed automatically through MT5 WITHOUT manual approval.\n\n"
+    + "Existing pending proposals will NOT be executed automatically.\n"
+    + "The mode returns to OFF after a backend restart.")) return;
+  try {
+    const res = await api("/api/auto-trading", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: enable,
+        reason: enable ? "enabled from dashboard" : "disabled from dashboard",
+      }),
+    });
+    applyAutoTrading(res.enabled);
+    toast(enable
+      ? "AUTO TRADING ENABLED — trades execute without approval"
+      : "Auto trading disabled — manual approval required", enable ? "err" : "ok");
+    await loadOverview();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+});
+$("#killBtn").addEventListener("click", async () => {  const enable = !state.kill;
   if (enable && !confirm("Enable the kill switch? All new executions will be blocked immediately.")) return;
   try {
     await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ enabled: enable }) });

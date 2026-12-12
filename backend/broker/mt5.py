@@ -275,6 +275,7 @@ class MT5Broker:
             price=float(getattr(result, "price", price) or price),
             message=f"{result.retcode}: {result.comment}",
             retcode=int(result.retcode),
+            volume=float(getattr(result, "volume", 0.0) or 0.0),
         )
 
     def positions(self) -> list[Position]:
